@@ -1,0 +1,164 @@
+erDiagram
+    USUARIO {
+        int id PK
+        string email UK "único, minúsculas"
+        string password_hash "BCrypt"
+        string nombre
+        string apellidos
+        enum rol "discriminador"
+        boolean activo
+        datetime ultimo_acceso
+        datetime created_at
+    }
+    ADMINISTRADOR {
+        int usuario_id PK,FK
+        boolean es_superadmin
+    }
+    CONSERJE {
+        int usuario_id PK,FK
+        enum turno "MANANA, TARDE, PARTIDO"
+        string punto_acceso
+    }
+    MIEMBRO_DIRECCION {
+        int usuario_id PK,FK
+        enum cargo "DIRECTOR, JEFE_ESTUDIOS..."
+    }
+    CURSO_ACADEMICO {
+        int id PK
+        string nombre UK "2026-2027"
+        date fecha_inicio
+        date fecha_fin
+        boolean vigente "solo uno"
+    }
+    GRUPO {
+        int id PK
+        int curso_academico_id FK
+        string nombre "2º DAW A"
+        string ensenanza
+        int nivel
+    }
+    ALUMNO {
+        int id PK
+        string nia UK "clave Séneca"
+        string dni_nie UK "opcional"
+        string nombre
+        string apellidos
+        date fecha_nacimiento "edad derivada"
+        string foto_path
+        uuid qr_token UK "opaco"
+        boolean activo
+    }
+    MATRICULA {
+        int id PK
+        int alumno_id FK
+        int grupo_id FK
+        enum estado "ACTIVA, BAJA"
+        date fecha_alta
+        date fecha_baja
+    }
+    OBSERVACION {
+        int id PK
+        int alumno_id FK
+        int autor_id FK
+        enum tipo
+        string texto
+        boolean sensible
+        date fecha_inicio
+        date fecha_fin "NULL = permanente"
+    }
+    AUTORIZACION_SALIDA {
+        int id PK
+        int alumno_id FK
+        int registrada_por_id FK
+        enum tipo "PERMANENTE, PUNTUAL"
+        string tutor_legal
+        string motivo
+        date fecha_inicio
+        date fecha_fin
+        time hora_desde
+        time hora_hasta
+        datetime revocada_en
+    }
+    MOVIMIENTO {
+        bigint id PK
+        int alumno_id FK
+        int conserje_id FK
+        int autorizacion_id FK "opcional"
+        enum tipo "ENTRADA, SALIDA"
+        enum estado_autorizacion
+        string motivo_excepcion
+        string observacion_puntual
+        datetime fecha_hora "momento real"
+        datetime registrado_en
+        enum origen "ONLINE, OFFLINE_SYNC"
+        uuid client_uuid UK
+    }
+    IMPORTACION {
+        int id PK
+        int administrador_id FK
+        int curso_academico_id FK
+        string nombre_fichero
+        enum formato "CSV, XML"
+        enum estado
+        int total_filas
+        int insertados
+        int actualizados
+        datetime iniciada_en
+        datetime finalizada_en
+    }
+    INCIDENCIA_IMPORTACION {
+        int id PK
+        int importacion_id FK
+        int numero_linea
+        enum tipo
+        string mensaje
+        text linea_original
+    }
+    REGISTRO_AUDITORIA {
+        bigint id PK
+        int usuario_id FK "NULL si login fallido"
+        enum accion
+        string entidad
+        bigint entidad_id
+        string detalle
+        inet ip_origen
+        datetime created_at
+    }
+    EMISION_CARNET {
+        int id PK
+        int alumno_id FK
+        int emitido_por_id FK
+        enum formato "PDF, PNG"
+        datetime emitido_en
+    }
+
+    %% Jerarquía de herencia (total y disjunta)
+    USUARIO ||--o| ADMINISTRADOR : "es un"
+    USUARIO ||--o| CONSERJE : "es un"
+    USUARIO ||--o| MIEMBRO_DIRECCION : "es un"
+
+    %% Organización académica
+    CURSO_ACADEMICO ||--o{ GRUPO : organiza
+    ALUMNO ||--o{ MATRICULA : "se matricula"
+    GRUPO ||--o{ MATRICULA : agrupa
+
+    %% Ficha del alumno
+    ALUMNO ||--o{ OBSERVACION : tiene
+    USUARIO ||--o{ OBSERVACION : redacta
+    ALUMNO ||--o{ AUTORIZACION_SALIDA : recibe
+    USUARIO ||--o{ AUTORIZACION_SALIDA : registra
+
+    %% Control de accesos
+    ALUMNO ||--o{ MOVIMIENTO : realiza
+    CONSERJE ||--o{ MOVIMIENTO : valida
+    AUTORIZACION_SALIDA |o--o{ MOVIMIENTO : ampara
+
+    %% Ingesta de Séneca
+    ADMINISTRADOR ||--o{ IMPORTACION : lanza
+    CURSO_ACADEMICO ||--o{ IMPORTACION : carga
+    IMPORTACION ||--o{ INCIDENCIA_IMPORTACION : "pone en cuarentena"
+
+    %% Auditoría y carnets
+    USUARIO |o--o{ REGISTRO_AUDITORIA : genera
+    ALUMNO ||--o{ EMISION_CARNET : obtiene
+    ADMINISTRADOR ||--o{ EMISION_CARNET : emite

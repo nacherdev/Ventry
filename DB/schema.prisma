@@ -1,0 +1,462 @@
+// =============================================================================
+//  VENTRY · Esquema Prisma equivalente a DB/init.sql (Sesión 9)
+// -----------------------------------------------------------------------------
+//  · Fuente de verdad de la Sesión 9: DB/init.sql (DDL manual).
+//  · Este fichero es el contrato de persistencia que usará el backend
+//    (Node.js 20 + Express + Prisma 6, arquitectura de la Sesión 8). Sustituirá a
+//    backend/prisma/schema.prisma de la PoC al empezar el Sprint 2.
+//  · Prisma no sabe expresar CHECK, triggers, vistas, índices parciales ni el
+//    índice GIN de trigramas: esos objetos van en el SQL de la migración (copiados
+//    de DB/init.sql). El volcado de lo que Prisma genera por sí solo está en
+//    DB/prisma_generated.sql y la diferencia con el script manual se explica en
+//    DOCS/DB_DESIGN.md §5.3.
+//  · Convención: modelos en PascalCase y campos en camelCase en el código;
+//    @map / @@map mantienen snake_case en PostgreSQL.
+// =============================================================================
+
+generator client {
+  provider        = "prisma-client-js"
+  binaryTargets   = ["native", "linux-musl-openssl-3.0.x"]
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [unaccent, pg_trgm]
+}
+
+// -----------------------------------------------------------------------------
+// Enumerados (CREATE TYPE ... AS ENUM)
+// -----------------------------------------------------------------------------
+enum RolUsuario {
+  ROLE_ADMIN
+  ROLE_CONSERJE
+  ROLE_DIRECCION
+
+  @@map("rol_usuario")
+}
+
+enum TurnoConserje {
+  MANANA
+  TARDE
+  PARTIDO
+
+  @@map("turno_conserje")
+}
+
+enum CargoDireccion {
+  DIRECTOR
+  VICEDIRECTOR
+  JEFE_ESTUDIOS
+  SECRETARIO
+
+  @@map("cargo_direccion")
+}
+
+enum EstadoMatricula {
+  ACTIVA
+  BAJA
+
+  @@map("estado_matricula")
+}
+
+enum TipoAutorizacion {
+  PERMANENTE
+  PUNTUAL
+
+  @@map("tipo_autorizacion")
+}
+
+enum TipoObservacion {
+  CONTRATO_LABORAL
+  CONVALIDACION
+  EXCEPCION_HORARIA
+  OTRA
+
+  @@map("tipo_observacion")
+}
+
+enum TipoMovimiento {
+  ENTRADA
+  SALIDA
+
+  @@map("tipo_movimiento")
+}
+
+/// Base legal de un movimiento. ENTRADA => NO_REQUERIDA; SALIDA => cualquier otro.
+enum EstadoAutorizacionMov {
+  NO_REQUERIDA
+  MAYOR_EDAD
+  AUTORIZACION_PREVIA
+  EXCEPCIONAL
+  DENEGADA
+
+  @@map("estado_autorizacion_mov")
+}
+
+enum OrigenMovimiento {
+  ONLINE
+  OFFLINE_SYNC
+
+  @@map("origen_movimiento")
+}
+
+enum FormatoImportacion {
+  CSV
+  XML
+
+  @@map("formato_importacion")
+}
+
+enum EstadoImportacion {
+  EN_PROCESO
+  COMPLETADA
+  COMPLETADA_CON_AVISOS
+  FALLIDA
+
+  @@map("estado_importacion")
+}
+
+enum TipoIncidencia {
+  SIN_FECHA_NACIMIENTO
+  SIN_IDENTIFICADOR
+  FORMATO_INVALIDO
+  DUPLICADO_EN_FICHERO
+
+  @@map("tipo_incidencia")
+}
+
+enum FormatoCarnet {
+  PDF
+  PNG
+
+  @@map("formato_carnet")
+}
+
+enum AccionAuditoria {
+  LOGIN_OK
+  LOGIN_FALLIDO
+  USUARIO_CREADO
+  USUARIO_MODIFICADO
+  USUARIO_DESACTIVADO
+  IMPORTACION_SENECA
+  SALIDA_EXCEPCIONAL
+  OBSERVACION_CREADA
+  OBSERVACION_MODIFICADA
+  AUTORIZACION_REGISTRADA
+  AUTORIZACION_REVOCADA
+  CARNET_GENERADO
+
+  @@map("accion_auditoria")
+}
+
+// -----------------------------------------------------------------------------
+// Tabla técnica de la PoC (health check)
+// -----------------------------------------------------------------------------
+model SystemStatus {
+  id        Int      @id @default(autoincrement())
+  message   String   @db.VarChar(120)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("system_status")
+}
+
+// -----------------------------------------------------------------------------
+// Jerarquía de usuarios · Tabla por Subclase (total y disjunta)
+// Prisma no tiene herencia: cada subclase es un modelo 1:1 con Usuario cuya PK
+// es también FK. La FK compuesta (usuarioId, rol) -> (id, rol) impide que un
+// usuario aparezca en una subclase que no corresponde a su rol.
+// -----------------------------------------------------------------------------
+
+/// Superclase del personal autorizado (RF-01, RF-02).
+model Usuario {
+  id           Int        @id @default(autoincrement())
+  email        String     @unique(map: "uq_usuarios_email") @db.VarChar(255) /// RF-02: 409 si se repite
+  passwordHash String     @map("password_hash") @db.VarChar(255) /// BCrypt coste >= 10 (RNF-02)
+  nombre       String     @db.VarChar(80)
+  apellidos    String     @db.VarChar(120)
+  rol          RolUsuario /// Discriminador de la jerarquía y rol del JWT
+  activo       Boolean    @default(true)
+  ultimoAcceso DateTime?  @map("ultimo_acceso") @db.Timestamptz(6)
+  createdAt    DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  // Subclases (como mucho una existe, la que coincide con `rol`)
+  administrador    Administrador?
+  conserje         Conserje?
+  miembroDireccion MiembroDireccion?
+
+  // Asociaciones
+  observaciones        Observacion[]
+  autorizacionesSalida AutorizacionSalida[]
+  registrosAuditoria   RegistroAuditoria[]
+
+  @@unique([id, rol], map: "uq_usuarios_id_rol")
+  @@index([rol, activo], map: "idx_usuarios_rol_activo")
+  @@map("usuarios")
+}
+
+/// Subclase: administrador del centro.
+model Administrador {
+  usuarioId    Int        @id @map("usuario_id")
+  rol          RolUsuario @default(ROLE_ADMIN)
+  esSuperadmin Boolean    @default(false) @map("es_superadmin")
+
+  usuario         Usuario         @relation(fields: [usuarioId, rol], references: [id, rol], onDelete: Cascade, onUpdate: Restrict, map: "fk_administradores_usuario")
+  importaciones   Importacion[]
+  emisionesCarnet EmisionCarnet[]
+
+  @@unique([usuarioId, rol], map: "uq_administradores_usuario_rol") /// Requerido por Prisma para la relación 1:1 con FK compuesta
+  @@map("administradores")
+}
+
+/// Subclase: personal de conserjería.
+model Conserje {
+  usuarioId   Int           @id @map("usuario_id")
+  rol         RolUsuario    @default(ROLE_CONSERJE)
+  turno       TurnoConserje @default(MANANA)
+  puntoAcceso String        @default("Conserjería principal") @map("punto_acceso") @db.VarChar(60)
+
+  usuario     Usuario      @relation(fields: [usuarioId, rol], references: [id, rol], onDelete: Cascade, onUpdate: Restrict, map: "fk_conserjes_usuario")
+  movimientos Movimiento[]
+
+  @@unique([usuarioId, rol], map: "uq_conserjes_usuario_rol") /// Requerido por Prisma para la relación 1:1 con FK compuesta
+  @@map("conserjes")
+}
+
+/// Subclase: equipo directivo / jefatura de estudios.
+model MiembroDireccion {
+  usuarioId Int            @id @map("usuario_id")
+  rol       RolUsuario     @default(ROLE_DIRECCION)
+  cargo     CargoDireccion
+
+  usuario Usuario @relation(fields: [usuarioId, rol], references: [id, rol], onDelete: Cascade, onUpdate: Restrict, map: "fk_miembros_direccion_usuario")
+
+  @@unique([usuarioId, rol], map: "uq_miembros_direccion_usuario_rol") /// Requerido por Prisma para la relación 1:1 con FK compuesta
+  @@map("miembros_direccion")
+}
+
+// -----------------------------------------------------------------------------
+// Organización académica
+// -----------------------------------------------------------------------------
+model CursoAcademico {
+  id          Int      @id @default(autoincrement())
+  nombre      String   @unique(map: "uq_cursos_academicos_nombre") @db.VarChar(9) /// '2026-2027'
+  fechaInicio DateTime @map("fecha_inicio") @db.Date
+  fechaFin    DateTime @map("fecha_fin") @db.Date
+  vigente     Boolean  @default(false) /// Índice único parcial: solo uno vigente
+
+  grupos        Grupo[]
+  importaciones Importacion[]
+
+  @@map("cursos_academicos")
+}
+
+model Grupo {
+  id               Int    @id @default(autoincrement())
+  cursoAcademicoId Int    @map("curso_academico_id")
+  nombre           String @db.VarChar(40) /// '2º DAW A'
+  ensenanza        String @db.VarChar(80)
+  nivel            Int    @db.SmallInt
+
+  cursoAcademico CursoAcademico @relation(fields: [cursoAcademicoId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_grupos_curso_academico")
+  matriculas     Matricula[]
+
+  @@unique([cursoAcademicoId, nombre], map: "uq_grupos_curso_nombre")
+  @@index([cursoAcademicoId], map: "idx_grupos_curso_academico")
+  @@map("grupos")
+}
+
+// -----------------------------------------------------------------------------
+// Alumnado
+// -----------------------------------------------------------------------------
+
+/// Censo importado de Séneca. La mayoría de edad se CALCULA (vista v_alumnos_acceso).
+model Alumno {
+  id              Int       @id @default(autoincrement())
+  nia             String    @unique(map: "uq_alumnos_nia") @db.VarChar(20) /// Clave del upsert (RF-03)
+  dniNie          String?   @unique(map: "uq_alumnos_dni_nie") @map("dni_nie") @db.VarChar(9)
+  nombre          String    @db.VarChar(80)
+  apellidos       String    @db.VarChar(120)
+  fechaNacimiento DateTime? @map("fecha_nacimiento") @db.Date /// Nunca sale de la API; NULL => Luz Roja
+  fotoPath        String?   @map("foto_path") @db.VarChar(255)
+  qrToken         String    @unique(map: "uq_alumnos_qr_token") @default(dbgenerated("gen_random_uuid()")) @map("qr_token") @db.Uuid
+  activo          Boolean   @default(true)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  matriculas           Matricula[]
+  observaciones        Observacion[]
+  autorizacionesSalida AutorizacionSalida[]
+  movimientos          Movimiento[]
+  emisionesCarnet      EmisionCarnet[]
+
+  @@index([apellidos, nombre], map: "idx_alumnos_apellidos_nombre")
+  @@map("alumnos")
+}
+
+/// Tabla intermedia de la relación N:M Alumno <-> Grupo.
+model Matricula {
+  id        Int             @id @default(autoincrement())
+  alumnoId  Int             @map("alumno_id")
+  grupoId   Int             @map("grupo_id")
+  estado    EstadoMatricula @default(ACTIVA)
+  fechaAlta DateTime        @default(dbgenerated("CURRENT_DATE")) @map("fecha_alta") @db.Date
+  fechaBaja DateTime?       @map("fecha_baja") @db.Date
+
+  alumno Alumno @relation(fields: [alumnoId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_matriculas_alumno")
+  grupo  Grupo  @relation(fields: [grupoId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_matriculas_grupo")
+
+  @@unique([alumnoId, grupoId], map: "uq_matriculas_alumno_grupo")
+  @@index([grupoId], map: "idx_matriculas_grupo")
+  @@map("matriculas")
+}
+
+// -----------------------------------------------------------------------------
+// Observaciones y autorizaciones
+// -----------------------------------------------------------------------------
+model Observacion {
+  id          Int             @id @default(autoincrement())
+  alumnoId    Int             @map("alumno_id")
+  autorId     Int             @map("autor_id") /// ROLE_ADMIN o ROLE_DIRECCION (RF-10)
+  tipo        TipoObservacion @default(OTRA)
+  texto       String          @db.VarChar(500)
+  sensible    Boolean         @default(true) /// Oculta en la vista rápida de menores (RF-06)
+  fechaInicio DateTime        @default(dbgenerated("CURRENT_DATE")) @map("fecha_inicio") @db.Date
+  fechaFin    DateTime?       @map("fecha_fin") @db.Date /// NULL = permanente
+  createdAt   DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime        @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  alumno Alumno  @relation(fields: [alumnoId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_observaciones_alumno")
+  autor  Usuario @relation(fields: [autorId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_observaciones_autor")
+
+  @@index([alumnoId, fechaInicio, fechaFin], map: "idx_observaciones_alumno_vigencia")
+  @@index([autorId], map: "idx_observaciones_autor")
+  @@map("observaciones")
+}
+
+/// Autorización paterna/tutorial previa para la salida de un menor.
+model AutorizacionSalida {
+  id              Int              @id @default(autoincrement())
+  alumnoId        Int              @map("alumno_id")
+  registradaPorId Int              @map("registrada_por_id")
+  tipo            TipoAutorizacion
+  tutorLegal      String           @map("tutor_legal") @db.VarChar(160)
+  motivo          String           @db.VarChar(300)
+  fechaInicio     DateTime         @map("fecha_inicio") @db.Date
+  fechaFin        DateTime?        @map("fecha_fin") @db.Date
+  horaDesde       DateTime?        @map("hora_desde") @db.Time(6)
+  horaHasta       DateTime?        @map("hora_hasta") @db.Time(6)
+  revocadaEn      DateTime?        @map("revocada_en") @db.Timestamptz(6)
+  createdAt       DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  alumno        Alumno       @relation(fields: [alumnoId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_autorizaciones_alumno")
+  registradaPor Usuario      @relation(fields: [registradaPorId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_autorizaciones_usuario")
+  movimientos   Movimiento[]
+
+  @@index([registradaPorId], map: "idx_autorizaciones_registrada_por")
+  @@map("autorizaciones_salida")
+}
+
+// -----------------------------------------------------------------------------
+// Movimientos (inmutables: trigger trg_movimientos_inmutable)
+// -----------------------------------------------------------------------------
+model Movimiento {
+  id                 BigInt                @id @default(autoincrement())
+  alumnoId           Int                   @map("alumno_id")
+  conserjeId         Int                   @map("conserje_id")
+  autorizacionId     Int?                  @map("autorizacion_id")
+  tipo               TipoMovimiento
+  estadoAutorizacion EstadoAutorizacionMov @map("estado_autorizacion")
+  motivoExcepcion    String?               @map("motivo_excepcion") @db.VarChar(300) /// Obligatorio si EXCEPCIONAL
+  observacionPuntual String?               @map("observacion_puntual") @db.VarChar(300)
+  fechaHora          DateTime              @map("fecha_hora") @db.Timestamptz(6) /// Momento real (se respeta en modo offline)
+  registradoEn       DateTime              @default(now()) @map("registrado_en") @db.Timestamptz(6)
+  origen             OrigenMovimiento      @default(ONLINE)
+  clientUuid         String                @unique(map: "uq_movimientos_client_uuid") @default(dbgenerated("gen_random_uuid()")) @map("client_uuid") @db.Uuid /// Idempotencia de la cola offline (RF-11)
+
+  alumno       Alumno              @relation(fields: [alumnoId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_movimientos_alumno")
+  conserje     Conserje            @relation(fields: [conserjeId], references: [usuarioId], onDelete: Restrict, onUpdate: NoAction, map: "fk_movimientos_conserje")
+  autorizacion AutorizacionSalida? @relation(fields: [autorizacionId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_movimientos_autorizacion")
+
+  @@index([alumnoId, fechaHora(sort: Desc)], map: "idx_movimientos_alumno_fecha")
+  @@index([fechaHora(sort: Desc)], map: "idx_movimientos_fecha")
+  @@index([conserjeId], map: "idx_movimientos_conserje")
+  @@map("movimientos")
+}
+
+// -----------------------------------------------------------------------------
+// Ingesta de Séneca
+// -----------------------------------------------------------------------------
+model Importacion {
+  id               Int                @id @default(autoincrement())
+  administradorId  Int                @map("administrador_id")
+  cursoAcademicoId Int                @map("curso_academico_id")
+  nombreFichero    String             @map("nombre_fichero") @db.VarChar(255)
+  formato          FormatoImportacion
+  estado           EstadoImportacion  @default(EN_PROCESO)
+  totalFilas       Int                @default(0) @map("total_filas")
+  insertados       Int                @default(0)
+  actualizados     Int                @default(0)
+  iniciadaEn       DateTime           @default(now()) @map("iniciada_en") @db.Timestamptz(6)
+  finalizadaEn     DateTime?          @map("finalizada_en") @db.Timestamptz(6)
+
+  administrador  Administrador           @relation(fields: [administradorId], references: [usuarioId], onDelete: Restrict, onUpdate: NoAction, map: "fk_importaciones_administrador")
+  cursoAcademico CursoAcademico          @relation(fields: [cursoAcademicoId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_importaciones_curso_academico")
+  incidencias    IncidenciaImportacion[]
+
+  @@index([administradorId], map: "idx_importaciones_administrador")
+  @@index([cursoAcademicoId], map: "idx_importaciones_curso")
+  @@map("importaciones")
+}
+
+/// Cuarentena de filas rechazadas (RF-04).
+model IncidenciaImportacion {
+  id            Int            @id @default(autoincrement())
+  importacionId Int            @map("importacion_id")
+  numeroLinea   Int            @map("numero_linea")
+  tipo          TipoIncidencia
+  mensaje       String         @db.VarChar(300)
+  lineaOriginal String?        @map("linea_original")
+
+  importacion Importacion @relation(fields: [importacionId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_incidencias_importacion")
+
+  @@unique([importacionId, numeroLinea, tipo], map: "uq_incidencias_linea_tipo")
+  @@map("incidencias_importacion")
+}
+
+// -----------------------------------------------------------------------------
+// Auditoría (inmutable) y carnets
+// -----------------------------------------------------------------------------
+model RegistroAuditoria {
+  id        BigInt          @id @default(autoincrement())
+  usuarioId Int?            @map("usuario_id") /// NULL solo en LOGIN_FALLIDO de email inexistente
+  accion    AccionAuditoria
+  entidad   String?         @db.VarChar(40)
+  entidadId BigInt?         @map("entidad_id")
+  detalle   String?         @db.VarChar(500)
+  ipOrigen  String?         @map("ip_origen") @db.Inet
+  createdAt DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  usuario Usuario? @relation(fields: [usuarioId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "fk_auditoria_usuario")
+
+  @@index([usuarioId, createdAt(sort: Desc)], map: "idx_auditoria_usuario_fecha")
+  @@index([accion, createdAt(sort: Desc)], map: "idx_auditoria_accion_fecha")
+  @@map("registros_auditoria")
+}
+
+model EmisionCarnet {
+  id           Int           @id @default(autoincrement())
+  alumnoId     Int           @map("alumno_id")
+  emitidoPorId Int           @map("emitido_por_id")
+  formato      FormatoCarnet @default(PDF)
+  emitidoEn    DateTime      @default(now()) @map("emitido_en") @db.Timestamptz(6)
+
+  alumno     Alumno        @relation(fields: [alumnoId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "fk_emisiones_alumno")
+  emitidoPor Administrador @relation(fields: [emitidoPorId], references: [usuarioId], onDelete: Restrict, onUpdate: NoAction, map: "fk_emisiones_usuario")
+
+  @@index([alumnoId], map: "idx_emisiones_alumno")
+  @@index([emitidoPorId], map: "idx_emisiones_emitido_por")
+  @@map("emisiones_carnet")
+}
