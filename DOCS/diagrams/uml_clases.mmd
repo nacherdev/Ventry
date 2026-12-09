@@ -1,0 +1,130 @@
+classDiagram
+    direction TB
+    class Usuario {
+        +Int id
+        +String email
+        +String passwordHash
+        +String nombre
+        +String apellidos
+        +RolUsuario rol
+        +Boolean activo
+        +DateTime? ultimoAcceso
+    }
+    class Administrador {
+        +Boolean esSuperadmin
+    }
+    class Conserje {
+        +TurnoConserje turno
+        +String puntoAcceso
+    }
+    class MiembroDireccion {
+        +CargoDireccion cargo
+    }
+    Usuario <|-- Administrador
+    Usuario <|-- Conserje
+    Usuario <|-- MiembroDireccion
+
+    class CursoAcademico {
+        +Int id
+        +String nombre
+        +Date fechaInicio
+        +Date fechaFin
+        +Boolean vigente
+    }
+    class Grupo {
+        +Int id
+        +String nombre
+        +String ensenanza
+        +Int nivel
+    }
+    class Alumno {
+        +Int id
+        +String nia
+        +String? dniNie
+        +String nombre
+        +String apellidos
+        +Date? fechaNacimiento
+        +String? fotoPath
+        +String qrToken
+        +Boolean activo
+        +getEdad() Int
+        +esMayorEdad() Boolean
+    }
+    class Matricula {
+        +Int id
+        +EstadoMatricula estado
+        +Date fechaAlta
+        +Date? fechaBaja
+    }
+    class Observacion {
+        +Int id
+        +TipoObservacion tipo
+        +String texto
+        +Boolean sensible
+        +Date fechaInicio
+        +Date? fechaFin
+        +estaVigente() Boolean
+    }
+    class AutorizacionSalida {
+        +Int id
+        +TipoAutorizacion tipo
+        +String tutorLegal
+        +String motivo
+        +Date fechaInicio
+        +Date? fechaFin
+        +DateTime? revocadaEn
+    }
+    class Movimiento {
+        +BigInt id
+        +TipoMovimiento tipo
+        +EstadoAutorizacionMov estadoAutorizacion
+        +String? motivoExcepcion
+        +DateTime fechaHora
+        +DateTime registradoEn
+        +OrigenMovimiento origen
+        +String clientUuid
+    }
+    class Importacion {
+        +Int id
+        +String nombreFichero
+        +FormatoImportacion formato
+        +EstadoImportacion estado
+        +Int totalFilas
+        +Int insertados
+        +Int actualizados
+    }
+    class IncidenciaImportacion {
+        +Int id
+        +Int numeroLinea
+        +TipoIncidencia tipo
+        +String mensaje
+    }
+    class RegistroAuditoria {
+        +BigInt id
+        +AccionAuditoria accion
+        +String? entidad
+        +String? detalle
+        +DateTime createdAt
+    }
+    class EmisionCarnet {
+        +Int id
+        +FormatoCarnet formato
+        +DateTime emitidoEn
+    }
+
+    CursoAcademico "1" --> "0..*" Grupo : grupos
+    Alumno "1" *-- "0..*" Matricula : matriculas
+    Grupo "1" --> "0..*" Matricula : matriculas
+    Alumno "1" *-- "0..*" Observacion : observaciones
+    Usuario "1" --> "0..*" Observacion : redacta
+    Alumno "1" *-- "0..*" AutorizacionSalida : autorizaciones
+    Usuario "1" --> "0..*" AutorizacionSalida : registra
+    Alumno "1" --> "0..*" Movimiento : movimientos
+    Conserje "1" --> "0..*" Movimiento : valida
+    AutorizacionSalida "0..1" <-- "0..*" Movimiento : autorizacion
+    Administrador "1" --> "0..*" Importacion : lanza
+    CursoAcademico "1" --> "0..*" Importacion : importaciones
+    Importacion "1" *-- "0..*" IncidenciaImportacion : incidencias
+    Usuario "0..1" --> "0..*" RegistroAuditoria : auditoria
+    Alumno "1" *-- "0..*" EmisionCarnet : carnets
+    Administrador "1" --> "0..*" EmisionCarnet : emite

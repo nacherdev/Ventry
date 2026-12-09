@@ -1,0 +1,14 @@
+flowchart TB
+    U["<b>USUARIO</b><br/>(superclase)<br/><u>id</u>, email, password_hash,<br/>nombre, apellidos, rol, activo,<br/>ultimo_acceso, created_at"]
+    D(("d"))
+    A["<b>ADMINISTRADOR</b><br/>es_superadmin"]
+    C["<b>CONSERJE</b><br/>turno, punto_acceso"]
+    M["<b>MIEMBRO_DIRECCION</b><br/>cargo"]
+    U ===|"participación total"| D
+    D -->|"rol = ROLE_ADMIN"| A
+    D -->|"rol = ROLE_CONSERJE"| C
+    D -->|"rol = ROLE_DIRECCION"| M
+    classDef ent fill:#eef4ff,stroke:#2b4a8b,stroke-width:1.5px,color:#111;
+    classDef circ fill:#fff,stroke:#2b4a8b,stroke-width:2px,color:#111;
+    class U,A,C,M ent;
+    class D circ;
