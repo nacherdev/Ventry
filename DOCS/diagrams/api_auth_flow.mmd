@@ -1,0 +1,19 @@
+sequenceDiagram
+    autonumber
+    participant SPA as React SPA (tablet)
+    participant NG as Nginx
+    participant API as Express API
+    participant DB as PostgreSQL
+    SPA->>NG: POST /api/v1/auth/login {email, password}
+    NG->>API: reenvía /api/*
+    API->>DB: SELECT usuario por email (activo = true)
+    API->>API: bcrypt.compare(password, password_hash)
+    API->>DB: INSERT registros_auditoria (LOGIN_OK / LOGIN_FALLIDO)
+    API-->>SPA: 200 {accessToken, tokenType: "Bearer", expiresIn: 3600, userRole}
+    Note over SPA: Guarda el token en memoria (sessionStorage como respaldo)
+    SPA->>NG: GET /api/v1/alumnos?q=mar<br/>Authorization: Bearer <accessToken>
+    NG->>API: reenvía con X-Forwarded-For
+    API->>API: authJwt: verifica firma y exp → req.user = {id, rol}
+    API->>API: requireRole('ROLE_CONSERJE', ...) 
+    API-->>SPA: 200 {data, meta}
+    Note over SPA,API: Token caducado o ausente → 401 → la SPA vuelve al login

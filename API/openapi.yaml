@@ -1,0 +1,3822 @@
+openapi: 3.0.3
+
+# =============================================================================
+#  VENTRY · Contrato de interfaz Frontend (React) <-> Backend (Express)
+#  Sesión 10 · Diseño de API y Especificación OpenAPI (metodología Design-First)
+#  Coherente con: DB/init.sql (Sesión 9) y DOCS/ARCHITECTURE.md (Sesión 8)
+# =============================================================================
+
+info:
+  title: VENTRY API
+  version: 1.0.0
+  description: |
+    API REST de **VENTRY**, la aplicación de conserjería que controla las entradas y
+    salidas del alumnado, decide al momento si un alumno es mayor de edad
+    (**Luz Verde**) o menor (**Luz Roja**) y aplica la minimización de datos del RGPD.
+
+    **Convenciones**
+    - Base URL versionada: `/api/v1`. JSON en `camelCase`, fechas ISO-8601 (UTC con `Z`).
+    - Recursos en **plural**; la acción la indica el **verbo HTTP**, nunca la URL.
+    - Colecciones paginadas con `page` y `limit`. Respuesta con sobre `{ data, meta }`
+      y cabeceras `X-Total-Count` y `Link` (RFC 8288).
+    - Filtros como query params (`?activo=true`), búsqueda con `q` y ordenación con
+      `sort` (`-` delante = descendente, varios campos separados por coma).
+    - Todos los errores 4xx/5xx usan el mismo esquema `ErrorResponse`.
+
+    **Seguridad**: JWT Bearer (60 min) obtenido en `POST /auth/login`. Cada operación
+    indica los roles permitidos en su descripción y en la extensión `x-roles`.
+    Los campos sensibles (`passwordHash`, `fechaNacimiento`, `dniNie`, `qrToken`)
+    **nunca** aparecen en un DTO de salida.
+  contact:
+    name: Horsitos SL (Nacher, Julián, José Javier, David)
+    url: https://github.com/nacherdev/Ventry
+  license:
+    name: Uso académico (2º DAW, Proyecto Intermodular)
+    url: https://github.com/nacherdev/Ventry
+
+servers:
+  - url: http://localhost:8080/api/v1
+    description: Docker Compose local a través de Nginx (ventry_web, mismo origen que la SPA)
+  - url: http://localhost:3000/api/v1
+    description: Acceso directo al contenedor ventry_api (depuración con Postman/curl)
+  - url: https://ventry.iesejemplo.es/api/v1
+    description: Preproducción/producción detrás de Nginx con TLS 1.2/1.3 (RNF-02)
+
+security:
+  - BearerAuth: []
+
+tags:
+  - name: Sistema
+    description: Estado del servicio (health check de la PoC de la Sesión 8)
+  - name: Autenticación
+    description: Login y emisión de JWT (RF-01)
+  - name: Usuarios
+    description: Gestión del personal y roles RBAC (RF-02). Solo ROLE_ADMIN.
+  - name: Cursos académicos
+    description: Cursos académicos (solo uno vigente) y sus grupos
+  - name: Grupos
+    description: Grupos de cada curso académico
+  - name: Alumnos
+    description: Censo del alumnado, búsqueda rápida (RF-05), ficha Luz Verde/Roja (RF-06) y QR (RF-07)
+  - name: Observaciones
+    description: Observaciones y excepciones horarias de la ficha (RF-10)
+  - name: Autorizaciones de salida
+    description: Autorizaciones previas del tutor legal para salidas de menores (RF-09)
+  - name: Movimientos
+    description: Histórico inmutable de entradas y salidas (RF-09) y sincronización offline (RF-11)
+  - name: Importaciones
+    description: Ingesta ETL de ficheros de Séneca y cuarentena de incidencias (RF-03, RF-04)
+  - name: Carnets
+    description: Generación de carnets con QR opaco (RF-08)
+  - name: Auditoría
+    description: Registro inmutable de acciones críticas (RNF-03)
+
+# =============================================================================
+#  PATHS
+# =============================================================================
+paths:
+
+  # ---------------------------------------------------------------- Sistema
+  /health:
+    get:
+      tags: [Sistema]
+      operationId: getHealth
+      summary: Comprobar el estado de la API y de la base de datos (público)
+      description: |
+        Hace una consulta real a la tabla `system_status`. Lo usan el healthcheck de
+        Docker y el panel de estado del frontend. **Público**, sin JWT.
+      security: []
+      x-roles: [PUBLIC]
+      responses:
+        '200':
+          description: API y base de datos operativas
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponseDTO'
+        '503':
+          description: La base de datos no responde
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                timestamp: '2026-12-20T08:15:00Z'
+                status: 503
+                error: Service Unavailable
+                code: DATABASE_UNAVAILABLE
+                message: La base de datos no responde.
+                path: /api/v1/health
+                details: null
+        '429':
+          $ref: '#/components/responses/TooManyRequestsError'
+
+  # ---------------------------------------------------------- Autenticación
+  /auth/login:
+    post:
+      tags: [Autenticación]
+      operationId: login
+      summary: Iniciar sesión y obtener un JWT (público)
+      description: |
+        **RF-01.** Comprueba que el usuario existe y está activo y valida la contraseña
+        con BCrypt. Si falla, devuelve `401` **sin indicar qué campo es incorrecto**.
+        El token caduca a los 60 minutos e incluye `sub` (id) y `rol`.
+        Cada intento queda en `registros_auditoria` (`LOGIN_OK` / `LOGIN_FALLIDO`).
+        Limitado a 5 intentos por minuto e IP (`429`).
+      security: []
+      x-roles: [PUBLIC]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequestDTO'
+      responses:
+        '200':
+          description: Credenciales correctas, se devuelve el token de acceso
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponseDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          description: Credenciales incorrectas o cuenta desactivada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                timestamp: '2026-12-20T07:58:12Z'
+                status: 401
+                error: Unauthorized
+                code: INVALID_CREDENTIALS
+                message: Email o contraseña incorrectos.
+                path: /api/v1/auth/login
+                details: null
+        '429':
+          $ref: '#/components/responses/TooManyRequestsError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /auth/me:
+    get:
+      tags: [Autenticación]
+      operationId: getCurrentUser
+      summary: Obtener el perfil del usuario autenticado (todos los roles)
+      description: |
+        Devuelve el usuario dueño del JWT. La SPA lo usa al recargar la página para
+        reconstruir el estado de sesión y el menú según el rol.
+      x-roles: [ROLE_ADMIN, ROLE_CONSERJE, ROLE_DIRECCION]
+      responses:
+        '200':
+          description: Perfil del usuario autenticado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsuarioResponseDTO'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  # --------------------------------------------------------------- Usuarios
+  /usuarios:
+    get:
+      tags: [Usuarios]
+      operationId: listUsuarios
+      summary: Listar el personal (ROLE_ADMIN)
+      description: '**RF-02.** Listado paginado y filtrable del personal autorizado.'
+      x-roles: [ROLE_ADMIN]
+      parameters:
+        - $ref: '#/components/parameters/PageQueryParam'
+        - $ref: '#/components/parameters/LimitQueryParam'
+        - $ref: '#/components/parameters/SearchQueryParam'
+        - name: rol
+          in: query
+          description: Filtra por rol
+          schema:
+            $ref: '#/components/schemas/RolUsuario'
+        - $ref: '#/components/parameters/ActivoQueryParam'
+        - name: sort
+          in: query
+          description: 'Campos: `apellidos`, `nombre`, `email`, `createdAt`, `ultimoAcceso`'
+          schema:
+            type: string
+            default: apellidos,nombre
+            example: -ultimoAcceso
+      responses:
+        '200':
+          description: Página de usuarios
+          headers:
+            X-Total-Count:
+              $ref: '#/components/headers/X-Total-Count'
+            Link:
+              $ref: '#/components/headers/Link'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsuarioPageDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [Usuarios]
+      operationId: createUsuario
+      summary: Crear una cuenta de personal (ROLE_ADMIN)
+      description: |
+        **RF-02.** Crea la fila de `usuarios` y la de su subclase (`administradores`,
+        `conserjes` o `miembros_direccion`) en la misma transacción. La contraseña se
+        guarda con BCrypt (coste 12) y nunca se devuelve. Email duplicado → `409`.
+      x-roles: [ROLE_ADMIN]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateUsuarioDTO'
+      responses:
+        '201':
+          description: Usuario creado
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsuarioResponseDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '409':
+          description: Ya existe un usuario con ese email
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                timestamp: '2026-12-20T09:02:44Z'
+                status: 409
+                error: Conflict
+                code: EMAIL_ALREADY_EXISTS
+                message: Ya existe un usuario con el email lucia.romero@iesejemplo.es.
+                path: /api/v1/usuarios
+                details:
+                  - field: email
+                    issue: El email ya está registrado
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaTypeError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /usuarios/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IdPathParam'
+    get:
+      tags: [Usuarios]
+      operationId: getUsuario
+      summary: Obtener un usuario (ROLE_ADMIN)
+      description: '**RF-02.** Ficha de un usuario con los atributos de su subclase. Nunca incluye la contraseña.'
+      x-roles: [ROLE_ADMIN]
+      responses:
+        '200':
+          description: Ficha del usuario (sin contraseña)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsuarioResponseDTO'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    patch:
+      tags: [Usuarios]
+      operationId: updateUsuario
+      summary: Modificar parcialmente un usuario (ROLE_ADMIN)
+      description: |
+        **RF-02.** Solo se envían los campos que cambian. El `rol` no se puede cambiar
+        (determina la subclase): se desactiva la cuenta y se crea otra. Enviar
+        `password` restablece la contraseña. Un administrador no puede ponerse
+        `activo: false` a sí mismo (`409 SELF_DEACTIVATION_FORBIDDEN`).
+      x-roles: [ROLE_ADMIN]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateUsuarioDTO'
+      responses:
+        '200':
+          description: Usuario actualizado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsuarioResponseDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaTypeError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    delete:
+      tags: [Usuarios]
+      operationId: deactivateUsuario
+      summary: Desactivar un usuario, baja lógica (ROLE_ADMIN)
+      description: |
+        **RF-02.** No borra la fila (los movimientos y la auditoría la referencian con
+        `RESTRICT`): pone `activo = false` y registra `USUARIO_DESACTIVADO`. A partir de
+        ese momento el login devuelve `401`. Desactivarse a uno mismo → `409`.
+      x-roles: [ROLE_ADMIN]
+      responses:
+        '204':
+          $ref: '#/components/responses/NoContent'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          description: Un administrador no puede desactivar su propia cuenta
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                timestamp: '2026-12-20T09:10:00Z'
+                status: 409
+                error: Conflict
+                code: SELF_DEACTIVATION_FORBIDDEN
+                message: No puedes desactivar tu propia cuenta.
+                path: /api/v1/usuarios/1
+                details: null
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  # ------------------------------------------------------ Cursos académicos
+  /cursos-academicos:
+    get:
+      tags: [Cursos académicos]
+      operationId: listCursosAcademicos
+      summary: Listar cursos académicos (todos los roles)
+      description: 'Listado de cursos académicos. Con `vigente=true` devuelve solo el curso en vigor (como mucho uno).'
+      x-roles: [ROLE_ADMIN, ROLE_CONSERJE, ROLE_DIRECCION]
+      parameters:
+        - $ref: '#/components/parameters/PageQueryParam'
+        - $ref: '#/components/parameters/LimitQueryParam'
+        - name: vigente
+          in: query
+          description: '`true` devuelve solo el curso vigente'
+          schema:
+            type: boolean
+            example: true
+        - name: sort
+          in: query
+          description: 'Campos: `nombre`, `fechaInicio`'
+          schema:
+            type: string
+            default: -fechaInicio
+            example: -fechaInicio
+      responses:
+        '200':
+          description: Página de cursos académicos
+          headers:
+            X-Total-Count:
+              $ref: '#/components/headers/X-Total-Count'
+            Link:
+              $ref: '#/components/headers/Link'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CursoAcademicoPageDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [Cursos académicos]
+      operationId: createCursoAcademico
+      summary: Crear un curso académico (ROLE_ADMIN)
+      description: |
+        Si se crea con `vigente: true`, el curso vigente anterior deja de serlo en la
+        misma transacción (índice único parcial `uq_cursos_academicos_vigente`).
+        Nombre repetido → `409`.
+      x-roles: [ROLE_ADMIN]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCursoAcademicoDTO'
+      responses:
+        '201':
+          description: Curso académico creado
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CursoAcademicoResponseDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaTypeError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /cursos-academicos/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IdPathParam'
+    get:
+      tags: [Cursos académicos]
+      operationId: getCursoAcademico
+      summary: Obtener un curso académico (todos los roles)
+      description: 'Datos de un curso académico.'
+      x-roles: [ROLE_ADMIN, ROLE_CONSERJE, ROLE_DIRECCION]
+      responses:
+        '200':
+          description: Curso académico
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CursoAcademicoResponseDTO'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    patch:
+      tags: [Cursos académicos]
+      operationId: updateCursoAcademico
+      summary: Modificar un curso académico o marcarlo como vigente (ROLE_ADMIN)
+      description: 'Modificación parcial. `vigente: true` hace que el curso vigente anterior deje de serlo en la misma transacción. Nombre repetido → `409`.'
+      x-roles: [ROLE_ADMIN]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateCursoAcademicoDTO'
+      responses:
+        '200':
+          description: Curso académico actualizado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CursoAcademicoResponseDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaTypeError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  # ----------------------------------------------------------------- Grupos
+  /grupos:
+    get:
+      tags: [Grupos]
+      operationId: listGrupos
+      summary: Listar grupos (todos los roles)
+      description: Por defecto devuelve los grupos del curso académico vigente.
+      x-roles: [ROLE_ADMIN, ROLE_CONSERJE, ROLE_DIRECCION]
+      parameters:
+        - $ref: '#/components/parameters/PageQueryParam'
+        - $ref: '#/components/parameters/LimitQueryParam'
+        - name: cursoAcademicoId
+          in: query
+          description: Curso académico (por defecto, el vigente)
+          schema:
+            type: integer
+            minimum: 1
+            example: 3
+        - name: nivel
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 6
+            example: 2
+        - $ref: '#/components/parameters/SearchQueryParam'
+        - name: sort
+          in: query
+          description: 'Campos: `nombre`, `nivel`, `ensenanza`'
+          schema:
+            type: string
+            default: nivel,nombre
+            example: nombre
+      responses:
+        '200':
+          description: Página de grupos
+          headers:
+            X-Total-Count:
+              $ref: '#/components/headers/X-Total-Count'
+            Link:
+              $ref: '#/components/headers/Link'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GrupoPageDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [Grupos]
+      operationId: createGrupo
+      summary: Crear un grupo (ROLE_ADMIN)
+      description: |
+        Normalmente los grupos llegan con la importación de Séneca; este endpoint
+        permite crearlos a mano. Nombre repetido en el mismo curso → `409`.
+      x-roles: [ROLE_ADMIN]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateGrupoDTO'
+      responses:
+        '201':
+          description: Grupo creado
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GrupoResponseDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: El curso académico indicado no existe
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                timestamp: '2026-12-20T10:15:00Z'
+                status: 404
+                error: Not Found
+                code: RESOURCE_NOT_FOUND
+                message: No existe ningún curso académico con id 99.
+                path: /api/v1/grupos
+                details:
+                  - field: cursoAcademicoId
+                    issue: El recurso referenciado no existe
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaTypeError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /grupos/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IdPathParam'
+    get:
+      tags: [Grupos]
+      operationId: getGrupo
+      summary: Obtener un grupo (todos los roles)
+      description: 'Datos de un grupo con su curso académico y el número de matrículas activas.'
+      x-roles: [ROLE_ADMIN, ROLE_CONSERJE, ROLE_DIRECCION]
+      responses:
+        '200':
+          description: Grupo
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GrupoResponseDTO'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    patch:
+      tags: [Grupos]
+      operationId: updateGrupo
+      summary: Modificar un grupo (ROLE_ADMIN)
+      description: 'Modificación parcial. Nombre repetido dentro del mismo curso académico → `409`.'
+      x-roles: [ROLE_ADMIN]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateGrupoDTO'
+      responses:
+        '200':
+          description: Grupo actualizado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GrupoResponseDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaTypeError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    delete:
+      tags: [Grupos]
+      operationId: deleteGrupo
+      summary: Eliminar un grupo sin matrículas (ROLE_ADMIN)
+      description: |
+        Borrado físico. Si el grupo tiene matrículas, la FK `RESTRICT` lo impide y la
+        API responde `409 RESOURCE_IN_USE`.
+      x-roles: [ROLE_ADMIN]
+      responses:
+        '204':
+          $ref: '#/components/responses/NoContent'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          description: El grupo tiene matrículas y no se puede borrar
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                timestamp: '2026-12-20T10:00:00Z'
+                status: 409
+                error: Conflict
+                code: RESOURCE_IN_USE
+                message: El grupo 2º DAW A tiene 27 matrículas y no se puede eliminar.
+                path: /api/v1/grupos/12
+                details: null
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  # ---------------------------------------------------------------- Alumnos
+  /alumnos:
+    get:
+      tags: [Alumnos]
+      operationId: searchAlumnos
+      summary: Buscar alumnos por nombre, apellidos, DNI/NIE o NIA (todos los roles)
+      description: |
+        **RF-05 / RNF-01 (p95 < 200 ms).** Búsqueda parcial insensible a mayúsculas y
+        tildes (índice GIN `pg_trgm` + `unaccent`). Si se envía `q` debe tener al menos
+        2 caracteres (`400 QUERY_TOO_SHORT`). Máximo **20** resultados por página.
+        Devuelve solo datos básicos y el estado calculado, nunca la fecha de nacimiento.
+        Sustituye a la ruta `GET /alumnos/buscar` de la PoC (verbo en la URL).
+      x-roles: [ROLE_ADMIN, ROLE_CONSERJE, ROLE_DIRECCION]
+      parameters:
+        - name: q
+          in: query
+          description: Texto a buscar (mínimo 2 caracteres)
+          schema:
+            type: string
+            minLength: 2
+            maxLength: 60
+            example: martin
+        - $ref: '#/components/parameters/PageQueryParam'
+        - name: limit
+          in: query
+          description: Tamaño de página (máximo 20, RF-05 regla 3)
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 20
+            default: 20
+            example: 20
+        - name: grupoId
+          in: query
+          description: Filtra por el grupo de la matrícula activa
+          schema:
+            type: integer
+            minimum: 1
+            example: 12
+        - name: estadoLuz
+          in: query
+          description: Filtra por Luz Verde (mayores) o Luz Roja (menores o sin fecha)
+          schema:
+            $ref: '#/components/schemas/EstadoLuz'
+        - name: activo
+          in: query
+          description: 'Por defecto `true`. Solo ROLE_ADMIN puede pedir `false`.'
+          schema:
+            type: boolean
+            default: true
+            example: true
+        - name: sort
+          in: query
+          description: 'Campos: `apellidos`, `nombre`, `curso`'
+          schema:
+            type: string
+            default: apellidos,nombre
+            example: apellidos,nombre
+      responses:
+        '200':
+          description: Página de coincidencias
+          headers:
+            X-Total-Count:
+              $ref: '#/components/headers/X-Total-Count'
+            Link:
+              $ref: '#/components/headers/Link'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlumnoBusquedaPageDTO'
+        '400':
+          description: '`q` con menos de 2 caracteres o parámetros inválidos'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                timestamp: '2026-12-20T08:30:05Z'
+                status: 400
+                error: Bad Request
+                code: QUERY_TOO_SHORT
+                message: El parámetro "q" debe tener al menos 2 caracteres.
+                path: /api/v1/alumnos
+                details:
+                  - field: q
+                    issue: 'Longitud mínima: 2'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [Alumnos]
+      operationId: createAlumno
+      summary: Dar de alta un alumno a mano (ROLE_ADMIN)
+      description: |
+        Alta manual (el flujo normal es la importación de Séneca). Genera el
+        `qr_token` opaco en la BD. NIA o DNI/NIE repetido → `409`.
+      x-roles: [ROLE_ADMIN]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAlumnoDTO'
+      responses:
+        '201':
+          description: Alumno creado
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlumnoResponseDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: El grupo indicado no existe
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                timestamp: '2026-12-20T10:15:00Z'
+                status: 404
+                error: Not Found
+                code: RESOURCE_NOT_FOUND
+                message: No existe ningún grupo con id 99.
+                path: /api/v1/alumnos
+                details:
+                  - field: grupoId
+                    issue: El recurso referenciado no existe
+        '409':
+          description: Ya existe un alumno con ese NIA o DNI/NIE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                timestamp: '2026-12-20T10:12:00Z'
+                status: 409
+                error: Conflict
+                code: NIA_ALREADY_EXISTS
+                message: Ya existe un alumno con el NIA 1234567.
+                path: /api/v1/alumnos
+                details:
+                  - field: nia
+                    issue: El NIA ya está registrado
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaTypeError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /codigos-qr/{qrToken}:
+    get:
+      tags: [Alumnos]
+      operationId: getFichaAccesoByQr
+      summary: Abrir la ficha de acceso escaneando el QR (todos los roles)
+      description: |
+        **RF-07 / RNF-01.** Busca por el identificador opaco del carnet (índice único
+        `uq_alumnos_qr_token`). El recurso es el **código QR** (sustantivo) y su
+        representación es la ficha de acceso de su titular. Sustituye a
+        `GET /alumnos/qr/{codigo}` del ERS para no chocar con `/alumnos/{alumnoId}/...`. Si el código no existe, el alumno está de baja o no tiene matrícula
+        en el curso vigente → `404 QR_NOT_FOUND` (el frontend lanza la alerta sonora).
+        Devuelve la misma ficha filtrada por privacidad que `/alumnos/{alumnoId}/ficha-acceso`.
+      x-roles: [ROLE_ADMIN, ROLE_CONSERJE, ROLE_DIRECCION]
+      parameters:
+        - name: qrToken
+          in: path
+          required: true
+          description: UUID leído del código QR
+          schema:
+            type: string
+            format: uuid
+            example: 7b0d5c1e-3f4a-4b8e-9c2d-1a6f0e8b4c3d
+      responses:
+        '200':
+          description: Ficha de validación inmediata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FichaAccesoAlumnoDTO'
+              examples:
+                mayorDeEdad:
+                  $ref: '#/components/examples/FichaVerde'
+                menorDeEdad:
+                  $ref: '#/components/examples/FichaRoja'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: QR inexistente, alumno de baja o sin matrícula en el curso vigente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                timestamp: '2026-12-20T08:31:10Z'
+                status: 404
+                error: Not Found
+                code: QR_NOT_FOUND
+                message: El código QR no corresponde a ningún alumno activo del curso vigente.
+                path: /api/v1/codigos-qr/7b0d5c1e-3f4a-4b8e-9c2d-1a6f0e8b4c3d
+                details: null
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /alumnos/{alumnoId}:
+    parameters:
+      - $ref: '#/components/parameters/AlumnoIdPathParam'
+    get:
+      tags: [Alumnos]
+      operationId: getAlumno
+      summary: Obtener la ficha administrativa de un alumno (ROLE_ADMIN, ROLE_DIRECCION)
+      description: |
+        Vista de gestión. Aun así no expone `fechaNacimiento`, `dniNie` ni `qrToken`:
+        solo indicadores derivados (`tieneFechaNacimiento`, `dniNieEnmascarado`).
+      x-roles: [ROLE_ADMIN, ROLE_DIRECCION]
+      responses:
+        '200':
+          description: Alumno
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlumnoResponseDTO'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    patch:
+      tags: [Alumnos]
+      operationId: updateAlumno
+      summary: Corregir datos o dar de baja a un alumno (ROLE_ADMIN)
+      description: |
+        Corrección manual de datos de Séneca. `activo: false` da de baja al alumno
+        (su QR pasa a responder `404`). Los alumnos no se borran físicamente porque
+        sus movimientos los referencian con `RESTRICT`.
+      x-roles: [ROLE_ADMIN]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateAlumnoDTO'
+      responses:
+        '200':
+          description: Alumno actualizado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlumnoResponseDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaTypeError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /alumnos/{alumnoId}/ficha-acceso:
+    parameters:
+      - $ref: '#/components/parameters/AlumnoIdPathParam'
+    get:
+      tags: [Alumnos]
+      operationId: getFichaAcceso
+      summary: Obtener la ficha de acceso Luz Verde / Luz Roja (todos los roles)
+      description: |
+        **RF-06.** Representación filtrada por privacidad (patrón P-03 de la Sesión 8):
+        - **VERDE** (edad ≥ 18): foto, nombre, curso, grupo, edad y observaciones vigentes.
+        - **ROJO** (menor o sin fecha de nacimiento): solo nombre, apellidos, curso,
+          aviso de restricción y, si existe, la autorización de salida vigente. Sin foto,
+          sin edad y sin observaciones sensibles (RNF-03).
+      x-roles: [ROLE_ADMIN, ROLE_CONSERJE, ROLE_DIRECCION]
+      responses:
+        '200':
+          description: Ficha adaptada al perfil de privacidad
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FichaAccesoAlumnoDTO'
+              examples:
+                mayorDeEdad:
+                  $ref: '#/components/examples/FichaVerde'
+                menorDeEdad:
+                  $ref: '#/components/examples/FichaRoja'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /alumnos/{alumnoId}/foto:
+    parameters:
+      - $ref: '#/components/parameters/AlumnoIdPathParam'
+    get:
+      tags: [Alumnos]
+      operationId: getFotoAlumno
+      summary: Descargar la fotografía de un alumno mayor de edad (todos los roles)
+      description: |
+        **RF-06 / RNF-03.** Solo se sirve la foto de alumnos con Luz Verde. Para un
+        menor la API responde `403 MINOR_DATA_RESTRICTED` aunque la foto exista.
+        Se envía con `Cache-Control: private, max-age=600`.
+      x-roles: [ROLE_ADMIN, ROLE_CONSERJE, ROLE_DIRECCION]
+      responses:
+        '200':
+          description: Fotografía
+          content:
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Rol sin permiso o alumno menor de edad (dato protegido)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                timestamp: '2026-12-20T08:32:00Z'
+                status: 403
+                error: Forbidden
+                code: MINOR_DATA_RESTRICTED
+                message: La fotografía de un menor de edad no se muestra en conserjería.
+                path: /api/v1/alumnos/58/foto
+                details: null
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    put:
+      tags: [Alumnos]
+      operationId: uploadFotoAlumno
+      summary: Subir o reemplazar la fotografía (ROLE_ADMIN)
+      description: JPEG o PNG, máximo 2 MB. Se guarda en el volumen de fotos y se actualiza `foto_path`.
+      x-roles: [ROLE_ADMIN]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [foto]
+              properties:
+                foto:
+                  type: string
+                  format: binary
+                  description: Imagen JPEG/PNG (máx. 2 MB)
+      responses:
+        '204':
+          $ref: '#/components/responses/NoContent'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '413':
+          $ref: '#/components/responses/PayloadTooLargeError'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaTypeError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /alumnos/{alumnoId}/matriculas:
+    parameters:
+      - $ref: '#/components/parameters/AlumnoIdPathParam'
+    get:
+      tags: [Alumnos]
+      operationId: listMatriculasAlumno
+      summary: Histórico de matrículas del alumno (ROLE_ADMIN, ROLE_DIRECCION)
+      description: Relación N:M Alumno–Grupo (tabla `matriculas`). Como máximo una `ACTIVA`.
+      x-roles: [ROLE_ADMIN, ROLE_DIRECCION]
+      responses:
+        '200':
+          description: Matrículas ordenadas de la más reciente a la más antigua
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/MatriculaResponseDTO'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  # ---------------------------------------------------------- Observaciones
+  /alumnos/{alumnoId}/observaciones:
+    parameters:
+      - $ref: '#/components/parameters/AlumnoIdPathParam'
+    get:
+      tags: [Observaciones]
+      operationId: listObservacionesAlumno
+      summary: Listar las observaciones de un alumno (todos los roles)
+      description: |
+        **RF-10.** Para `ROLE_CONSERJE` se fuerza `vigentes=true` (regla 2) y, si el
+        alumno es menor, se excluyen las observaciones con `sensible = true` (RF-06).
+      x-roles: [ROLE_ADMIN, ROLE_CONSERJE, ROLE_DIRECCION]
+      parameters:
+        - name: vigentes
+          in: query
+          description: '`true` = solo las vigentes hoy (vista `v_observaciones_vigentes`)'
+          schema:
+            type: boolean
+            default: true
+            example: true
+        - name: tipo
+          in: query
+          schema:
+            $ref: '#/components/schemas/TipoObservacion'
+        - $ref: '#/components/parameters/PageQueryParam'
+        - $ref: '#/components/parameters/LimitQueryParam'
+      responses:
+        '200':
+          description: Página de observaciones
+          headers:
+            X-Total-Count:
+              $ref: '#/components/headers/X-Total-Count'
+            Link:
+              $ref: '#/components/headers/Link'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ObservacionPageDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [Observaciones]
+      operationId: createObservacion
+      summary: Añadir una observación a la ficha (ROLE_ADMIN, ROLE_DIRECCION)
+      description: |
+        **RF-10 regla 1.** El autor es el usuario del JWT. `fechaFin` vacía = permanente.
+        Queda en auditoría como `OBSERVACION_CREADA`.
+      x-roles: [ROLE_ADMIN, ROLE_DIRECCION]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateObservacionDTO'
+      responses:
+        '201':
+          description: Observación creada y vinculada a la ficha
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ObservacionResponseDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaTypeError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /observaciones/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IdPathParam'
+    get:
+      tags: [Observaciones]
+      operationId: getObservacion
+      summary: Obtener una observación (ROLE_ADMIN, ROLE_DIRECCION)
+      description: '**RF-10.** Observación completa, incluido el autor y si es sensible.'
+      x-roles: [ROLE_ADMIN, ROLE_DIRECCION]
+      responses:
+        '200':
+          description: Observación
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ObservacionResponseDTO'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    patch:
+      tags: [Observaciones]
+      operationId: updateObservacion
+      summary: Modificar una observación (ROLE_ADMIN, ROLE_DIRECCION)
+      description: Queda en auditoría como `OBSERVACION_MODIFICADA`.
+      x-roles: [ROLE_ADMIN, ROLE_DIRECCION]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateObservacionDTO'
+      responses:
+        '200':
+          description: Observación actualizada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ObservacionResponseDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaTypeError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    delete:
+      tags: [Observaciones]
+      operationId: deleteObservacion
+      summary: Eliminar una observación (ROLE_ADMIN, ROLE_DIRECCION)
+      description: |
+        Borrado físico (las observaciones no forman parte del histórico legal).
+        Para que deje de mostrarse sin borrarla, basta con poner `fechaFin`.
+      x-roles: [ROLE_ADMIN, ROLE_DIRECCION]
+      responses:
+        '204':
+          $ref: '#/components/responses/NoContent'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  # ----------------------------------------------- Autorizaciones de salida
+  /alumnos/{alumnoId}/autorizaciones:
+    parameters:
+      - $ref: '#/components/parameters/AlumnoIdPathParam'
+    get:
+      tags: [Autorizaciones de salida]
+      operationId: listAutorizacionesAlumno
+      summary: Listar las autorizaciones de salida de un alumno (todos los roles)
+      description: Con `vigentes=true` (por defecto) excluye las revocadas y las caducadas.
+      x-roles: [ROLE_ADMIN, ROLE_CONSERJE, ROLE_DIRECCION]
+      parameters:
+        - name: vigentes
+          in: query
+          schema:
+            type: boolean
+            default: true
+            example: true
+        - $ref: '#/components/parameters/PageQueryParam'
+        - $ref: '#/components/parameters/LimitQueryParam'
+      responses:
+        '200':
+          description: Página de autorizaciones
+          headers:
+            X-Total-Count:
+              $ref: '#/components/headers/X-Total-Count'
+            Link:
+              $ref: '#/components/headers/Link'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AutorizacionSalidaPageDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [Autorizaciones de salida]
+      operationId: createAutorizacion
+      summary: Registrar una autorización del tutor legal (ROLE_ADMIN, ROLE_DIRECCION)
+      description: |
+        `PUNTUAL` exige `fechaFin`; la franja horaria es opcional pero va completa
+        (`horaDesde` y `horaHasta`). Para un alumno mayor de edad → `409`
+        (no necesita autorización). Auditoría: `AUTORIZACION_REGISTRADA`.
+      x-roles: [ROLE_ADMIN, ROLE_DIRECCION]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAutorizacionSalidaDTO'
+      responses:
+        '201':
+          description: Autorización registrada
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AutorizacionSalidaResponseDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          description: El alumno es mayor de edad y no necesita autorización
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                timestamp: '2026-12-20T11:00:00Z'
+                status: 409
+                error: Conflict
+                code: AUTHORIZATION_NOT_REQUIRED
+                message: El alumno es mayor de edad; no necesita autorización de salida.
+                path: /api/v1/alumnos/41/autorizaciones
+                details: null
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaTypeError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /autorizaciones/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IdPathParam'
+    get:
+      tags: [Autorizaciones de salida]
+      operationId: getAutorizacion
+      summary: Obtener una autorización (todos los roles)
+      description: 'Autorización de salida completa; `vigente` se calcula con las fechas y `revocadaEn`.'
+      x-roles: [ROLE_ADMIN, ROLE_CONSERJE, ROLE_DIRECCION]
+      responses:
+        '200':
+          description: Autorización
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AutorizacionSalidaResponseDTO'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    delete:
+      tags: [Autorizaciones de salida]
+      operationId: revokeAutorizacion
+      summary: Revocar una autorización, baja lógica (ROLE_ADMIN, ROLE_DIRECCION)
+      description: |
+        No borra la fila (los movimientos que ampara la referencian con `RESTRICT`):
+        rellena `revocada_en`. Una autorización no se edita; para cambiarla se revoca y
+        se registra otra. Ya revocada → `409`. Auditoría: `AUTORIZACION_REVOCADA`.
+      x-roles: [ROLE_ADMIN, ROLE_DIRECCION]
+      responses:
+        '204':
+          $ref: '#/components/responses/NoContent'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          description: La autorización ya estaba revocada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                timestamp: '2026-12-20T11:05:00Z'
+                status: 409
+                error: Conflict
+                code: AUTHORIZATION_ALREADY_REVOKED
+                message: La autorización 9 ya fue revocada el 2026-12-18.
+                path: /api/v1/autorizaciones/9
+                details: null
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  # ------------------------------------------------------------ Movimientos
+  /movimientos:
+    get:
+      tags: [Movimientos]
+      operationId: listMovimientos
+      summary: Consultar el histórico de entradas y salidas (todos los roles)
+      description: |
+        **RF-09.** Para `ROLE_CONSERJE` el rango se limita al día actual (registro del
+        turno). Dirección y administración pueden consultar cualquier fecha (informes).
+        Orden por defecto: `-fechaHora`.
+      x-roles: [ROLE_ADMIN, ROLE_CONSERJE, ROLE_DIRECCION]
+      parameters:
+        - $ref: '#/components/parameters/PageQueryParam'
+        - $ref: '#/components/parameters/LimitQueryParam'
+        - name: alumnoId
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            example: 58
+        - name: conserjeId
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            example: 4
+        - name: tipo
+          in: query
+          schema:
+            $ref: '#/components/schemas/TipoMovimiento'
+        - name: estadoAutorizacion
+          in: query
+          schema:
+            $ref: '#/components/schemas/EstadoAutorizacionMovimiento'
+        - name: origen
+          in: query
+          schema:
+            $ref: '#/components/schemas/OrigenMovimiento'
+        - $ref: '#/components/parameters/DesdeQueryParam'
+        - $ref: '#/components/parameters/HastaQueryParam'
+        - name: sort
+          in: query
+          description: 'Campos: `fechaHora`, `registradoEn`'
+          schema:
+            type: string
+            default: -fechaHora
+            example: -fechaHora
+      responses:
+        '200':
+          description: Página de movimientos
+          headers:
+            X-Total-Count:
+              $ref: '#/components/headers/X-Total-Count'
+            Link:
+              $ref: '#/components/headers/Link'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MovimientoPageDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [Movimientos]
+      operationId: createMovimiento
+      summary: Registrar una entrada o salida (ROLE_CONSERJE)
+      description: |
+        **RF-09.** El conserje es el usuario del JWT. La **base legal** la decide el
+        servidor, nunca el cliente:
+
+        | Caso | `estadoAutorizacion` |
+        |---|---|
+        | `ENTRADA` | `NO_REQUERIDA` |
+        | `SALIDA` de mayor de edad | `MAYOR_EDAD` |
+        | `SALIDA` de menor con autorización vigente | `AUTORIZACION_PREVIA` (+ `autorizacionId`) |
+        | `SALIDA` de menor con `autorizacionExcepcional: true` y motivo ≥ 10 caracteres | `EXCEPCIONAL` (auditoría `SALIDA_EXCEPCIONAL`) |
+        | `SALIDA` de menor con `denegada: true` | `DENEGADA` (se registra el intento) |
+        | `SALIDA` de menor sin nada de lo anterior | **`409 EXIT_BLOCKED_MINOR`**, no se registra |
+
+        **Idempotencia:** `clientUuid` es obligatorio. Si ya existe un movimiento con ese
+        UUID se devuelve `200` con el movimiento original (no se duplica).
+        Los movimientos son **inmutables**: no existen `PUT`, `PATCH` ni `DELETE` (`405`).
+      x-roles: [ROLE_CONSERJE]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateMovimientoDTO'
+            examples:
+              salidaMayor:
+                summary: Salida de un mayor de edad
+                value:
+                  clientUuid: 0f8e6a52-91c4-4a1e-8d0b-6f2b9c7e1a34
+                  alumnoId: 41
+                  tipo: SALIDA
+                  observacionPuntual: Sale a las 13:30 por contrato de trabajo
+              salidaExcepcional:
+                summary: Salida excepcional de un menor
+                value:
+                  clientUuid: 3c2a9d10-5b7e-4f81-a6c3-2e9d8b0f7a12
+                  alumnoId: 58
+                  tipo: SALIDA
+                  autorizacionExcepcional: true
+                  motivoExcepcion: Indisposición, la madre lo recoge en conserjería
+      responses:
+        '201':
+          description: Movimiento registrado (marca temporal ISO-8601)
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MovimientoResponseDTO'
+        '200':
+          description: Reenvío idempotente; ya existía un movimiento con ese `clientUuid`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MovimientoResponseDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: El alumno no existe o está de baja
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                timestamp: '2026-12-20T10:15:00Z'
+                status: 404
+                error: Not Found
+                code: RESOURCE_NOT_FOUND
+                message: No existe ningún alumno activo con id 9999.
+                path: /api/v1/movimientos
+                details:
+                  - field: alumnoId
+                    issue: El recurso referenciado no existe
+        '409':
+          description: Salida de un menor sin autorización ni confirmación excepcional
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                timestamp: '2026-12-20T11:20:31Z'
+                status: 409
+                error: Conflict
+                code: EXIT_BLOCKED_MINOR
+                message: Salida bloqueada. El alumno es menor y no tiene autorización vigente.
+                path: /api/v1/movimientos
+                details:
+                  - field: autorizacionExcepcional
+                    issue: Confirma la salida excepcional e indica un motivo (mín. 10 caracteres)
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaTypeError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /movimientos/lotes:
+    post:
+      tags: [Movimientos]
+      operationId: syncLoteMovimientos
+      summary: Sincronizar la cola del modo sin conexión (ROLE_CONSERJE)
+      description: |
+        **RF-11.** Al recuperar la red, la SPA envía la cola local en un **lote**
+        (recurso `lotes`, máx. 200 movimientos). Cada movimiento conserva su
+        `fechaHora` original y se guarda con `origen = OFFLINE_SYNC`. Se procesa cada
+        uno por separado: un rechazo no anula el resto. Los `clientUuid` ya recibidos
+        se marcan `DUPLICADO` (idempotencia). La respuesta es `200` con el resultado de
+        cada elemento; la SPA vacía de la cola los `CREADO` y `DUPLICADO`.
+      x-roles: [ROLE_CONSERJE]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateLoteMovimientosDTO'
+      responses:
+        '200':
+          description: Lote procesado; resultado por movimiento
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoteMovimientosResponseDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '413':
+          $ref: '#/components/responses/PayloadTooLargeError'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaTypeError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /movimientos/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IdPathParam'
+    get:
+      tags: [Movimientos]
+      operationId: getMovimiento
+      summary: Obtener un movimiento (todos los roles)
+      description: '**RF-09.** Un movimiento del histórico. Para `ROLE_CONSERJE`, solo los del día actual (`403` si es anterior).'
+      x-roles: [ROLE_ADMIN, ROLE_CONSERJE, ROLE_DIRECCION]
+      responses:
+        '200':
+          description: Movimiento
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MovimientoResponseDTO'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /alumnos/{alumnoId}/movimientos:
+    parameters:
+      - $ref: '#/components/parameters/AlumnoIdPathParam'
+    get:
+      tags: [Movimientos]
+      operationId: listMovimientosAlumno
+      summary: Histórico de movimientos de un alumno (todos los roles)
+      description: |
+        Histórico de la ficha (índice `idx_movimientos_alumno_fecha`). Equivale a
+        `GET /movimientos?alumnoId={alumnoId}` pero comprueba que el alumno exista (`404`).
+      x-roles: [ROLE_ADMIN, ROLE_CONSERJE, ROLE_DIRECCION]
+      parameters:
+        - $ref: '#/components/parameters/PageQueryParam'
+        - $ref: '#/components/parameters/LimitQueryParam'
+        - name: tipo
+          in: query
+          schema:
+            $ref: '#/components/schemas/TipoMovimiento'
+        - $ref: '#/components/parameters/DesdeQueryParam'
+        - $ref: '#/components/parameters/HastaQueryParam'
+      responses:
+        '200':
+          description: Página de movimientos del alumno (más recientes primero)
+          headers:
+            X-Total-Count:
+              $ref: '#/components/headers/X-Total-Count'
+            Link:
+              $ref: '#/components/headers/Link'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MovimientoPageDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  # ---------------------------------------------------------- Importaciones
+  /importaciones:
+    get:
+      tags: [Importaciones]
+      operationId: listImportaciones
+      summary: Historial de importaciones de Séneca (ROLE_ADMIN)
+      description: '**RF-03.** Historial de cargas de Séneca con su resumen, de la más reciente a la más antigua.'
+      x-roles: [ROLE_ADMIN]
+      parameters:
+        - $ref: '#/components/parameters/PageQueryParam'
+        - $ref: '#/components/parameters/LimitQueryParam'
+        - name: estado
+          in: query
+          schema:
+            $ref: '#/components/schemas/EstadoImportacion'
+        - name: cursoAcademicoId
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            example: 3
+        - name: sort
+          in: query
+          description: 'Campos: `iniciadaEn`'
+          schema:
+            type: string
+            default: -iniciadaEn
+            example: -iniciadaEn
+      responses:
+        '200':
+          description: Página de importaciones
+          headers:
+            X-Total-Count:
+              $ref: '#/components/headers/X-Total-Count'
+            Link:
+              $ref: '#/components/headers/Link'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportacionPageDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [Importaciones]
+      operationId: createImportacion
+      summary: Subir un fichero de Séneca y procesarlo (ROLE_ADMIN)
+      description: |
+        **RF-03 / RF-04.** Crea un recurso `importacion`:
+        1. Valida cabeceras y tipos **antes** de abrir la transacción. Formato inválido →
+           `400 INVALID_IMPORT_FILE` con las líneas erróneas en `details`.
+        2. Hace *upsert* por NIA (o DNI/NIE) y actualiza grupo y matrícula.
+        3. Las filas sin fecha de nacimiento o identificador van a cuarentena
+           (`incidencias_importacion`) sin detener la carga; el alumno sin fecha queda
+           siempre en Luz Roja.
+        4. Devuelve `201` con el resumen (`totalProcesados`, `insertados`,
+           `actualizados`, `errores`). Auditoría: `IMPORTACION_SENECA`.
+
+        Máximo 5 MB. Para 2.500 alumnos se procesa de forma síncrona (< 10 s).
+      x-roles: [ROLE_ADMIN]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/CreateImportacionDTO'
+      responses:
+        '201':
+          description: Importación procesada; resumen y estado
+          headers:
+            Location:
+              $ref: '#/components/headers/Location'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportacionResponseDTO'
+        '400':
+          description: Fichero con cabeceras o tipos inválidos (no se importa nada)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                timestamp: '2026-12-20T12:00:00Z'
+                status: 400
+                error: Bad Request
+                code: INVALID_IMPORT_FILE
+                message: El fichero no tiene el formato de exportación de Séneca.
+                path: /api/v1/importaciones
+                details:
+                  - field: cabecera
+                    issue: Falta la columna obligatoria "NIA"
+                    line: 1
+                  - field: Fecha de nacimiento
+                    issue: 'Fecha con formato no válido: "31/02/2008"'
+                    line: 17
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: El curso académico indicado no existe
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                timestamp: '2026-12-20T10:15:00Z'
+                status: 404
+                error: Not Found
+                code: RESOURCE_NOT_FOUND
+                message: No existe ningún curso académico con id 99.
+                path: /api/v1/importaciones
+                details:
+                  - field: cursoAcademicoId
+                    issue: El recurso referenciado no existe
+        '409':
+          description: Ya hay una importación EN_PROCESO
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                timestamp: '2026-12-20T12:00:30Z'
+                status: 409
+                error: Conflict
+                code: IMPORT_IN_PROGRESS
+                message: Ya hay una importación en curso. Espera a que termine.
+                path: /api/v1/importaciones
+                details: null
+        '413':
+          $ref: '#/components/responses/PayloadTooLargeError'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaTypeError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /importaciones/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IdPathParam'
+    get:
+      tags: [Importaciones]
+      operationId: getImportacion
+      summary: Obtener el resumen de una importación (ROLE_ADMIN)
+      description: '**RF-03.** Resumen de una importación concreta (útil para consultar una carga anterior).'
+      x-roles: [ROLE_ADMIN]
+      responses:
+        '200':
+          description: Importación
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportacionResponseDTO'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /importaciones/{id}/incidencias:
+    parameters:
+      - $ref: '#/components/parameters/IdPathParam'
+    get:
+      tags: [Importaciones]
+      operationId: listIncidenciasImportacion
+      summary: Listar las filas en cuarentena de una importación (ROLE_ADMIN)
+      description: '**RF-04.** Advertencias de la carga, ordenadas por número de línea.'
+      x-roles: [ROLE_ADMIN]
+      parameters:
+        - $ref: '#/components/parameters/PageQueryParam'
+        - $ref: '#/components/parameters/LimitQueryParam'
+        - name: tipo
+          in: query
+          schema:
+            $ref: '#/components/schemas/TipoIncidencia'
+      responses:
+        '200':
+          description: Página de incidencias
+          headers:
+            X-Total-Count:
+              $ref: '#/components/headers/X-Total-Count'
+            Link:
+              $ref: '#/components/headers/Link'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IncidenciaImportacionPageDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  # ---------------------------------------------------------------- Carnets
+  /carnets:
+    get:
+      tags: [Carnets]
+      operationId: listCarnets
+      summary: Historial de carnets emitidos (ROLE_ADMIN)
+      description: '**RF-08.** Historial de carnets emitidos (tabla `emisiones_carnet`).'
+      x-roles: [ROLE_ADMIN]
+      parameters:
+        - $ref: '#/components/parameters/PageQueryParam'
+        - $ref: '#/components/parameters/LimitQueryParam'
+        - name: alumnoId
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            example: 41
+        - $ref: '#/components/parameters/DesdeQueryParam'
+        - $ref: '#/components/parameters/HastaQueryParam'
+      responses:
+        '200':
+          description: Página de emisiones de carnet
+          headers:
+            X-Total-Count:
+              $ref: '#/components/headers/X-Total-Count'
+            Link:
+              $ref: '#/components/headers/Link'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmisionCarnetPageDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [Carnets]
+      operationId: createCarnets
+      summary: Emitir y descargar carnets con QR (ROLE_ADMIN)
+      description: |
+        **RF-08 (Could).** Crea una `emision_carnet` por alumno y devuelve el fichero
+        generado (`Content-Disposition: attachment`). El QR contiene solo el `qr_token`
+        (UUID opaco), sin datos personales. `PNG` solo admite un alumno; `PDF` admite
+        hasta 100 (una página por carnet). Solo alumnos **activos y mayores de edad**:
+        si alguno no lo es → `409 CARNET_NOT_AVAILABLE` y no se emite ninguno.
+        Auditoría: `CARNET_GENERADO`.
+      x-roles: [ROLE_ADMIN]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateEmisionCarnetDTO'
+      responses:
+        '201':
+          description: Carnets emitidos; el cuerpo es el fichero descargable
+          headers:
+            Content-Disposition:
+              description: Nombre del fichero
+              schema:
+                type: string
+                example: attachment; filename="carnets-2026-12-20.pdf"
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+            image/png:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          description: Algún alumno está de baja o es menor de edad
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                timestamp: '2026-12-20T12:30:00Z'
+                status: 409
+                error: Conflict
+                code: CARNET_NOT_AVAILABLE
+                message: No se puede emitir el carnet de alumnos menores de edad o de baja.
+                path: /api/v1/carnets
+                details:
+                  - field: alumnoIds[1]
+                    issue: El alumno 58 es menor de edad
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaTypeError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  # -------------------------------------------------------------- Auditoría
+  /registros-auditoria:
+    get:
+      tags: [Auditoría]
+      operationId: listRegistrosAuditoria
+      summary: Consultar el registro de auditoría (ROLE_ADMIN)
+      description: |
+        **RNF-03.** Solo lectura: la tabla es inmutable (trigger que bloquea `UPDATE`
+        y `DELETE`), así que este recurso no admite escritura desde la API.
+      x-roles: [ROLE_ADMIN]
+      parameters:
+        - $ref: '#/components/parameters/PageQueryParam'
+        - $ref: '#/components/parameters/LimitQueryParam'
+        - name: accion
+          in: query
+          schema:
+            $ref: '#/components/schemas/AccionAuditoria'
+        - name: usuarioId
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            example: 1
+        - name: entidad
+          in: query
+          schema:
+            type: string
+            example: movimientos
+        - $ref: '#/components/parameters/DesdeQueryParam'
+        - $ref: '#/components/parameters/HastaQueryParam'
+        - name: sort
+          in: query
+          schema:
+            type: string
+            default: -createdAt
+            example: -createdAt
+      responses:
+        '200':
+          description: Página de registros de auditoría
+          headers:
+            X-Total-Count:
+              $ref: '#/components/headers/X-Total-Count'
+            Link:
+              $ref: '#/components/headers/Link'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegistroAuditoriaPageDTO'
+        '400':
+          $ref: '#/components/responses/BadRequestError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+# =============================================================================
+#  COMPONENTS
+# =============================================================================
+components:
+
+  # ------------------------------------------------------------- Seguridad
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Token obtenido en `POST /auth/login`. Enviar en cada petición:
+        `Authorization: Bearer <accessToken>`. Firmado con HS256, caduca a los 60 min.
+        Payload: `{ "sub": 4, "rol": "ROLE_CONSERJE", "iat": 1766217600, "exp": 1766221200 }`.
+
+  # ------------------------------------------------------------ Parámetros
+  parameters:
+    IdPathParam:
+      name: id
+      in: path
+      required: true
+      description: Identificador único del recurso
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+        example: 1
+    AlumnoIdPathParam:
+      name: alumnoId
+      in: path
+      required: true
+      description: Identificador del alumno
+      schema:
+        type: integer
+        minimum: 1
+        example: 41
+    PageQueryParam:
+      name: page
+      in: query
+      description: Número de página (empieza en 1)
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+        example: 1
+    LimitQueryParam:
+      name: limit
+      in: query
+      description: Elementos por página (máximo 100)
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+        example: 20
+    SearchQueryParam:
+      name: q
+      in: query
+      description: Búsqueda de texto libre (mínimo 2 caracteres)
+      schema:
+        type: string
+        minLength: 2
+        example: rome
+    ActivoQueryParam:
+      name: activo
+      in: query
+      description: Filtra por cuentas activas o desactivadas
+      schema:
+        type: boolean
+        example: true
+    DesdeQueryParam:
+      name: desde
+      in: query
+      description: Fecha/hora inicial incluida (ISO-8601)
+      schema:
+        type: string
+        format: date-time
+        example: '2026-12-20T00:00:00Z'
+    HastaQueryParam:
+      name: hasta
+      in: query
+      description: Fecha/hora final excluida (ISO-8601)
+      schema:
+        type: string
+        format: date-time
+        example: '2026-12-21T00:00:00Z'
+
+  # ------------------------------------------------------------- Cabeceras
+  headers:
+    X-Total-Count:
+      description: Número total de elementos de la colección (todas las páginas)
+      schema:
+        type: integer
+        example: 137
+    Link:
+      description: Enlaces de paginación (RFC 8288) `first`, `prev`, `next`, `last`
+      schema:
+        type: string
+        example: '</api/v1/alumnos?q=mar&page=2&limit=20>; rel="next", </api/v1/alumnos?q=mar&page=7&limit=20>; rel="last"'
+    Location:
+      description: URI del recurso recién creado
+      schema:
+        type: string
+        example: /api/v1/usuarios/7
+    Retry-After:
+      description: Segundos que hay que esperar antes de reintentar
+      schema:
+        type: integer
+        example: 42
+
+  # ------------------------------------------------- Respuestas reutilizables
+  responses:
+    NoContent:
+      description: Operación correcta sin cuerpo de respuesta
+    BadRequestError:
+      description: JSON mal formado o error de validación de los datos de entrada
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            timestamp: '2026-12-20T09:00:00Z'
+            status: 400
+            error: Bad Request
+            code: VALIDATION_ERROR
+            message: Los datos enviados contienen errores de validación.
+            path: /api/v1/usuarios
+            details:
+              - field: email
+                issue: Debe ser un email válido
+              - field: password
+                issue: Debe tener al menos 10 caracteres
+    UnauthorizedError:
+      description: Falta el token JWT, es inválido o ha caducado
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            timestamp: '2026-12-20T09:00:00Z'
+            status: 401
+            error: Unauthorized
+            code: TOKEN_EXPIRED
+            message: La sesión ha caducado. Vuelve a iniciar sesión.
+            path: /api/v1/alumnos
+            details: null
+    ForbiddenError:
+      description: Autenticado, pero su rol no tiene permiso para esta operación
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            timestamp: '2026-12-20T09:00:00Z'
+            status: 403
+            error: Forbidden
+            code: FORBIDDEN_ROLE
+            message: Tu rol (ROLE_CONSERJE) no tiene permiso para esta operación.
+            path: /api/v1/usuarios
+            details: null
+    NotFoundError:
+      description: El recurso solicitado no existe
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            timestamp: '2026-12-20T09:00:00Z'
+            status: 404
+            error: Not Found
+            code: RESOURCE_NOT_FOUND
+            message: No existe ningún alumno con id 9999.
+            path: /api/v1/alumnos/9999
+            details: null
+    ConflictError:
+      description: Conflicto con el estado actual o con una regla de negocio
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            timestamp: '2026-12-20T09:00:00Z'
+            status: 409
+            error: Conflict
+            code: DUPLICATE_RESOURCE
+            message: Ya existe un recurso con esos datos únicos.
+            path: /api/v1/cursos-academicos
+            details:
+              - field: nombre
+                issue: El curso 2026-2027 ya existe
+    PayloadTooLargeError:
+      description: El fichero o el cuerpo superan el tamaño máximo
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            timestamp: '2026-12-20T12:00:00Z'
+            status: 413
+            error: Payload Too Large
+            code: PAYLOAD_TOO_LARGE
+            message: El fichero supera el tamaño máximo de 5 MB.
+            path: /api/v1/importaciones
+            details: null
+    UnsupportedMediaTypeError:
+      description: Content-Type no admitido (las peticiones JSON exigen application/json)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            timestamp: '2026-12-20T12:00:00Z'
+            status: 415
+            error: Unsupported Media Type
+            code: UNSUPPORTED_MEDIA_TYPE
+            message: Content-Type debe ser application/json.
+            path: /api/v1/movimientos
+            details: null
+    TooManyRequestsError:
+      description: Se ha superado el límite de peticiones
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/Retry-After'
+        X-Rate-Limit-Limit:
+          description: Peticiones permitidas en el periodo actual
+          schema:
+            type: integer
+            example: 5
+        X-Rate-Limit-Remaining:
+          description: Peticiones restantes en el periodo actual
+          schema:
+            type: integer
+            example: 0
+        X-Rate-Limit-Reset:
+          description: Segundos que faltan para que se reinicie el periodo
+          schema:
+            type: integer
+            example: 42
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            timestamp: '2026-12-20T07:59:00Z'
+            status: 429
+            error: Too Many Requests
+            code: RATE_LIMIT_EXCEEDED
+            message: Demasiados intentos de inicio de sesión. Inténtalo en 42 segundos.
+            path: /api/v1/auth/login
+            details: null
+    InternalServerError:
+      description: Error no controlado en el servidor (no se exponen trazas)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            timestamp: '2026-12-20T09:00:00Z'
+            status: 500
+            error: Internal Server Error
+            code: INTERNAL_ERROR
+            message: Se ha producido un error inesperado. Inténtalo de nuevo.
+            path: /api/v1/movimientos
+            details: null
+
+  # --------------------------------------------------------------- Ejemplos
+  examples:
+    FichaVerde:
+      summary: Alumno mayor de edad (Luz Verde)
+      value:
+        id: 41
+        nombre: Lucía
+        apellidos: Martín Romero
+        nombreCompleto: Lucía Martín Romero
+        curso: 2º DAW A
+        grupo:
+          id: 12
+          nombre: 2º DAW A
+          ensenanza: CFGS Desarrollo de Aplicaciones Web
+        cursoAcademico: 2026-2027
+        estadoLuz: VERDE
+        esMayorEdad: true
+        edad: 19
+        fotoUrl: /api/v1/alumnos/41/foto
+        aviso: null
+        observaciones:
+          - id: 5
+            tipo: CONTRATO_LABORAL
+            texto: Sale a las 13:30 por contrato de trabajo (lunes a jueves)
+            fechaInicio: '2026-10-01'
+            fechaFin: '2027-06-20'
+        ultimoMovimiento:
+          id: 1874
+          tipo: ENTRADA
+          fechaHora: '2026-12-20T07:55:12Z'
+    FichaRoja:
+      summary: Alumno menor de edad (Luz Roja) con autorización vigente
+      value:
+        id: 58
+        nombre: Pablo
+        apellidos: García Ortega
+        nombreCompleto: Pablo García Ortega
+        curso: 1º DAW B
+        grupo:
+          id: 9
+          nombre: 1º DAW B
+          ensenanza: CFGS Desarrollo de Aplicaciones Web
+        cursoAcademico: 2026-2027
+        estadoLuz: ROJO
+        esMayorEdad: false
+        edad: null
+        fotoUrl: null
+        aviso: Menor de edad. Salida no permitida sin autorización del tutor legal.
+        observaciones: []
+        autorizacionVigente:
+          id: 9
+          tipo: PUNTUAL
+          fechaInicio: '2026-12-20'
+          fechaFin: '2026-12-20'
+          horaDesde: '12:00'
+          horaHasta: '14:00'
+
+  # ---------------------------------------------------------------- Schemas
+  schemas:
+
+    # ---- Enumerados (espejo de los CREATE TYPE de DB/init.sql) ----
+    RolUsuario:
+      type: string
+      enum: [ROLE_ADMIN, ROLE_CONSERJE, ROLE_DIRECCION]
+      example: ROLE_CONSERJE
+    TurnoConserje:
+      type: string
+      enum: [MANANA, TARDE, PARTIDO]
+      example: MANANA
+    CargoDireccion:
+      type: string
+      enum: [DIRECTOR, VICEDIRECTOR, JEFE_ESTUDIOS, SECRETARIO]
+      example: JEFE_ESTUDIOS
+    EstadoLuz:
+      type: string
+      description: Calculado al vuelo desde la fecha de nacimiento (vista `v_alumnos_acceso`)
+      enum: [VERDE, ROJO]
+      example: VERDE
+    EstadoMatricula:
+      type: string
+      enum: [ACTIVA, BAJA]
+      example: ACTIVA
+    TipoObservacion:
+      type: string
+      enum: [CONTRATO_LABORAL, CONVALIDACION, EXCEPCION_HORARIA, OTRA]
+      example: CONTRATO_LABORAL
+    TipoAutorizacion:
+      type: string
+      enum: [PERMANENTE, PUNTUAL]
+      example: PUNTUAL
+    TipoMovimiento:
+      type: string
+      enum: [ENTRADA, SALIDA]
+      example: SALIDA
+    EstadoAutorizacionMovimiento:
+      type: string
+      description: Base legal del movimiento (la decide el servidor)
+      enum: [NO_REQUERIDA, MAYOR_EDAD, AUTORIZACION_PREVIA, EXCEPCIONAL, DENEGADA]
+      example: MAYOR_EDAD
+    OrigenMovimiento:
+      type: string
+      enum: [ONLINE, OFFLINE_SYNC]
+      example: ONLINE
+    FormatoImportacion:
+      type: string
+      enum: [CSV, XML]
+      example: CSV
+    EstadoImportacion:
+      type: string
+      enum: [EN_PROCESO, COMPLETADA, COMPLETADA_CON_AVISOS, FALLIDA]
+      example: COMPLETADA_CON_AVISOS
+    TipoIncidencia:
+      type: string
+      enum: [SIN_FECHA_NACIMIENTO, SIN_IDENTIFICADOR, FORMATO_INVALIDO, DUPLICADO_EN_FICHERO]
+      example: SIN_FECHA_NACIMIENTO
+    FormatoCarnet:
+      type: string
+      enum: [PDF, PNG]
+      example: PDF
+    AccionAuditoria:
+      type: string
+      enum:
+        - LOGIN_OK
+        - LOGIN_FALLIDO
+        - USUARIO_CREADO
+        - USUARIO_MODIFICADO
+        - USUARIO_DESACTIVADO
+        - IMPORTACION_SENECA
+        - SALIDA_EXCEPCIONAL
+        - OBSERVACION_CREADA
+        - OBSERVACION_MODIFICADA
+        - AUTORIZACION_REGISTRADA
+        - AUTORIZACION_REVOCADA
+        - CARNET_GENERADO
+      example: SALIDA_EXCEPCIONAL
+
+    # ---- Errores ----
+    ErrorResponse:
+      type: object
+      description: Formato único de error para todas las respuestas 4xx y 5xx
+      required: [timestamp, status, error, code, message, path]
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+          description: Momento del error (UTC)
+          example: '2026-12-20T09:00:00Z'
+        status:
+          type: integer
+          description: Código HTTP (repetido para clientes que no leen la cabecera)
+          example: 400
+        error:
+          type: string
+          description: Frase estándar del código HTTP
+          example: Bad Request
+        code:
+          type: string
+          description: Código de negocio estable (ver catálogo en DOCS/API_SPEC.md §4)
+          example: VALIDATION_ERROR
+        message:
+          type: string
+          description: Mensaje en español apto para mostrar al usuario
+          example: Los datos enviados contienen errores de validación.
+        path:
+          type: string
+          description: Ruta de la petición
+          example: /api/v1/usuarios
+        details:
+          type: array
+          nullable: true
+          description: Errores por campo (validación) o por línea (importación)
+          items:
+            $ref: '#/components/schemas/ErrorDetail'
+    ErrorDetail:
+      type: object
+      required: [field, issue]
+      properties:
+        field:
+          type: string
+          description: Campo afectado (notación de punto/corchetes para anidados)
+          example: email
+        issue:
+          type: string
+          description: Descripción del problema
+          example: Debe ser un email válido
+        line:
+          type: integer
+          nullable: true
+          description: Línea del fichero (solo importaciones)
+          example: 17
+
+    # ---- Paginación ----
+    PaginationMeta:
+      type: object
+      required: [page, limit, totalItems, totalPages]
+      properties:
+        page:
+          type: integer
+          example: 1
+        limit:
+          type: integer
+          example: 20
+        totalItems:
+          type: integer
+          example: 137
+        totalPages:
+          type: integer
+          example: 7
+
+    # ---- Sistema ----
+    HealthResponseDTO:
+      type: object
+      required: [status, api, database, timestamp]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+          example: ok
+        api:
+          type: string
+          example: up
+        database:
+          type: string
+          example: up
+        message:
+          type: string
+          description: Último mensaje de la tabla system_status
+          example: VENTRY PoC operativa
+        timestamp:
+          type: string
+          format: date-time
+          example: '2026-12-20T08:15:00Z'
+
+    # ---- Autenticación ----
+    LoginRequestDTO:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 255
+          example: conserje.manana@iesejemplo.es
+        password:
+          type: string
+          format: password
+          minLength: 1
+          maxLength: 128
+          writeOnly: true
+          example: Conserje2026!
+    LoginResponseDTO:
+      type: object
+      required: [accessToken, tokenType, expiresIn, userRole, usuario]
+      properties:
+        accessToken:
+          type: string
+          description: JWT firmado (HS256)
+          example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOjQsInJvbCI6IlJPTEVfQ09OU0VSSkUiLCJpYXQiOjE3NjYyMTc2MDAsImV4cCI6MTc2NjIyMTIwMH0.3f9kQx2mZb8VJr1yW4nLcT0aP6sHdE5uG7iOqR2tY1w
+        tokenType:
+          type: string
+          enum: [Bearer]
+          example: Bearer
+        expiresIn:
+          type: integer
+          description: Segundos de validez del token
+          example: 3600
+        userRole:
+          $ref: '#/components/schemas/RolUsuario'
+        usuario:
+          $ref: '#/components/schemas/UsuarioResumenDTO'
+
+    # ---- Usuarios ----
+    UsuarioResumenDTO:
+      type: object
+      description: Referencia mínima a un usuario (autor, conserje, administrador…)
+      required: [id, nombreCompleto, rol]
+      properties:
+        id:
+          type: integer
+          example: 4
+        nombreCompleto:
+          type: string
+          example: Antonio Pérez Lara
+        rol:
+          $ref: '#/components/schemas/RolUsuario'
+    PerfilUsuarioDTO:
+      type: object
+      description: |
+        Atributos de la subclase. Solo se usan los del rol del usuario:
+        `esSuperadmin` (ROLE_ADMIN), `turno` y `puntoAcceso` (ROLE_CONSERJE),
+        `cargo` (ROLE_DIRECCION). El resto llegan a `null`.
+      properties:
+        esSuperadmin:
+          type: boolean
+          nullable: true
+          example: false
+        turno:
+          type: string
+          allOf:
+            - $ref: '#/components/schemas/TurnoConserje'
+          nullable: true
+          example: MANANA
+        puntoAcceso:
+          type: string
+          nullable: true
+          maxLength: 60
+          example: Conserjería principal
+        cargo:
+          type: string
+          allOf:
+            - $ref: '#/components/schemas/CargoDireccion'
+          nullable: true
+          example: JEFE_ESTUDIOS
+    CreateUsuarioDTO:
+      type: object
+      required: [email, password, nombre, apellidos, rol]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 255
+          description: Se guarda en minúsculas
+          example: lucia.romero@iesejemplo.es
+        password:
+          type: string
+          format: password
+          minLength: 10
+          maxLength: 128
+          writeOnly: true
+          description: Mínimo 10 caracteres; se guarda como hash BCrypt
+          example: Ventry#2026seguro
+        nombre:
+          type: string
+          minLength: 1
+          maxLength: 80
+          example: Lucía
+        apellidos:
+          type: string
+          minLength: 1
+          maxLength: 120
+          example: Romero Vidal
+        rol:
+          $ref: '#/components/schemas/RolUsuario'
+        perfil:
+          $ref: '#/components/schemas/PerfilUsuarioDTO'
+    UpdateUsuarioDTO:
+      type: object
+      minProperties: 1
+      description: Todos los campos son opcionales; al menos uno. El rol no se modifica.
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 255
+          example: lucia.romero@iesejemplo.es
+        password:
+          type: string
+          format: password
+          minLength: 10
+          maxLength: 128
+          writeOnly: true
+          example: NuevaClave#2027
+        nombre:
+          type: string
+          minLength: 1
+          maxLength: 80
+          example: Lucía
+        apellidos:
+          type: string
+          minLength: 1
+          maxLength: 120
+          example: Romero Vidal
+        activo:
+          type: boolean
+          example: true
+        perfil:
+          $ref: '#/components/schemas/PerfilUsuarioDTO'
+    UsuarioResponseDTO:
+      type: object
+      description: Ficha del usuario. Nunca incluye password ni passwordHash.
+      required: [id, email, nombre, apellidos, rol, activo, createdAt]
+      properties:
+        id:
+          type: integer
+          example: 4
+        email:
+          type: string
+          format: email
+          example: conserje.manana@iesejemplo.es
+        nombre:
+          type: string
+          example: Antonio
+        apellidos:
+          type: string
+          example: Pérez Lara
+        rol:
+          $ref: '#/components/schemas/RolUsuario'
+        activo:
+          type: boolean
+          example: true
+        perfil:
+          $ref: '#/components/schemas/PerfilUsuarioDTO'
+        ultimoAcceso:
+          type: string
+          format: date-time
+          nullable: true
+          example: '2026-12-20T07:58:12Z'
+        createdAt:
+          type: string
+          format: date-time
+          example: '2026-09-01T08:00:00Z'
+        updatedAt:
+          type: string
+          format: date-time
+          example: '2026-11-15T10:20:00Z'
+    UsuarioPageDTO:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/UsuarioResponseDTO'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+
+    # ---- Cursos académicos y grupos ----
+    CreateCursoAcademicoDTO:
+      type: object
+      required: [nombre, fechaInicio, fechaFin]
+      properties:
+        nombre:
+          type: string
+          pattern: '^\d{4}-\d{4}$'
+          example: 2026-2027
+        fechaInicio:
+          type: string
+          format: date
+          example: '2026-09-01'
+        fechaFin:
+          type: string
+          format: date
+          description: Debe ser posterior a fechaInicio
+          example: '2027-06-30'
+        vigente:
+          type: boolean
+          default: false
+          example: true
+    UpdateCursoAcademicoDTO:
+      type: object
+      minProperties: 1
+      properties:
+        nombre:
+          type: string
+          pattern: '^\d{4}-\d{4}$'
+          example: 2026-2027
+        fechaInicio:
+          type: string
+          format: date
+          example: '2026-09-01'
+        fechaFin:
+          type: string
+          format: date
+          example: '2027-06-30'
+        vigente:
+          type: boolean
+          example: true
+    CursoAcademicoResponseDTO:
+      type: object
+      required: [id, nombre, fechaInicio, fechaFin, vigente]
+      properties:
+        id:
+          type: integer
+          example: 3
+        nombre:
+          type: string
+          example: 2026-2027
+        fechaInicio:
+          type: string
+          format: date
+          example: '2026-09-01'
+        fechaFin:
+          type: string
+          format: date
+          example: '2027-06-30'
+        vigente:
+          type: boolean
+          example: true
+    CursoAcademicoPageDTO:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/CursoAcademicoResponseDTO'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+    CreateGrupoDTO:
+      type: object
+      required: [cursoAcademicoId, nombre, ensenanza, nivel]
+      properties:
+        cursoAcademicoId:
+          type: integer
+          minimum: 1
+          example: 3
+        nombre:
+          type: string
+          minLength: 1
+          maxLength: 40
+          example: 2º DAW A
+        ensenanza:
+          type: string
+          minLength: 1
+          maxLength: 80
+          example: CFGS Desarrollo de Aplicaciones Web
+        nivel:
+          type: integer
+          minimum: 1
+          maximum: 6
+          example: 2
+    UpdateGrupoDTO:
+      type: object
+      minProperties: 1
+      properties:
+        nombre:
+          type: string
+          minLength: 1
+          maxLength: 40
+          example: 2º DAW A
+        ensenanza:
+          type: string
+          minLength: 1
+          maxLength: 80
+          example: CFGS Desarrollo de Aplicaciones Web
+        nivel:
+          type: integer
+          minimum: 1
+          maximum: 6
+          example: 2
+    GrupoResumenDTO:
+      type: object
+      required: [id, nombre]
+      properties:
+        id:
+          type: integer
+          example: 12
+        nombre:
+          type: string
+          example: 2º DAW A
+        ensenanza:
+          type: string
+          example: CFGS Desarrollo de Aplicaciones Web
+    GrupoResponseDTO:
+      type: object
+      required: [id, cursoAcademico, nombre, ensenanza, nivel]
+      properties:
+        id:
+          type: integer
+          example: 12
+        cursoAcademico:
+          type: object
+          required: [id, nombre]
+          properties:
+            id:
+              type: integer
+              example: 3
+            nombre:
+              type: string
+              example: 2026-2027
+        nombre:
+          type: string
+          example: 2º DAW A
+        ensenanza:
+          type: string
+          example: CFGS Desarrollo de Aplicaciones Web
+        nivel:
+          type: integer
+          example: 2
+        totalAlumnos:
+          type: integer
+          description: Matrículas activas del grupo
+          example: 27
+    GrupoPageDTO:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/GrupoResponseDTO'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+
+    # ---- Alumnos ----
+    AlumnoResumenDTO:
+      type: object
+      description: Referencia mínima a un alumno dentro de otros recursos
+      required: [id, nombreCompleto]
+      properties:
+        id:
+          type: integer
+          example: 41
+        nombreCompleto:
+          type: string
+          example: Lucía Martín Romero
+        curso:
+          type: string
+          nullable: true
+          example: 2º DAW A
+    AlumnoBusquedaDTO:
+      type: object
+      description: Resultado de la búsqueda rápida (RF-05). Sin datos sensibles.
+      required: [id, nombreCompleto, esMayorEdad, estadoLuz]
+      properties:
+        id:
+          type: integer
+          example: 41
+        nombreCompleto:
+          type: string
+          example: Lucía Martín Romero
+        curso:
+          type: string
+          nullable: true
+          description: Grupo de la matrícula activa
+          example: 2º DAW A
+        esMayorEdad:
+          type: boolean
+          example: true
+        estadoLuz:
+          $ref: '#/components/schemas/EstadoLuz'
+    AlumnoBusquedaPageDTO:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          maxItems: 20
+          items:
+            $ref: '#/components/schemas/AlumnoBusquedaDTO'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+    CreateAlumnoDTO:
+      type: object
+      required: [nia, nombre, apellidos]
+      properties:
+        nia:
+          type: string
+          pattern: '^[0-9]{5,20}$'
+          description: Identificador de Séneca
+          example: '1234567'
+        dniNie:
+          type: string
+          pattern: '^([0-9]{8}[A-Z]|[XYZ][0-9]{7}[A-Z])$'
+          writeOnly: true
+          description: Opcional. Dato sensible, nunca se devuelve.
+          example: 12345678Z
+        nombre:
+          type: string
+          minLength: 1
+          maxLength: 80
+          example: Lucía
+        apellidos:
+          type: string
+          minLength: 1
+          maxLength: 120
+          example: Martín Romero
+        fechaNacimiento:
+          type: string
+          format: date
+          writeOnly: true
+          description: Dato sensible, nunca se devuelve. Sin fecha → siempre Luz Roja.
+          example: '2007-03-14'
+        grupoId:
+          type: integer
+          minimum: 1
+          description: Si se indica, crea la matrícula activa en ese grupo
+          example: 12
+    UpdateAlumnoDTO:
+      type: object
+      minProperties: 1
+      properties:
+        dniNie:
+          type: string
+          pattern: '^([0-9]{8}[A-Z]|[XYZ][0-9]{7}[A-Z])$'
+          writeOnly: true
+          example: 12345678Z
+        nombre:
+          type: string
+          minLength: 1
+          maxLength: 80
+          example: Lucía
+        apellidos:
+          type: string
+          minLength: 1
+          maxLength: 120
+          example: Martín Romero
+        fechaNacimiento:
+          type: string
+          format: date
+          writeOnly: true
+          example: '2007-03-14'
+        grupoId:
+          type: integer
+          minimum: 1
+          description: Cambio de grupo (cierra la matrícula activa y abre otra)
+          example: 12
+        activo:
+          type: boolean
+          description: '`false` = baja del alumno'
+          example: true
+    AlumnoResponseDTO:
+      type: object
+      description: |
+        Vista de gestión (admin/dirección). Sin `fechaNacimiento`, `dniNie` ni `qrToken`.
+      required: [id, nia, nombre, apellidos, nombreCompleto, esMayorEdad, estadoLuz, activo]
+      properties:
+        id:
+          type: integer
+          example: 41
+        nia:
+          type: string
+          example: '1234567'
+        nombre:
+          type: string
+          example: Lucía
+        apellidos:
+          type: string
+          example: Martín Romero
+        nombreCompleto:
+          type: string
+          example: Lucía Martín Romero
+        dniNieEnmascarado:
+          type: string
+          nullable: true
+          description: Solo los 4 últimos caracteres
+          example: '*****678Z'
+        tieneFechaNacimiento:
+          type: boolean
+          description: '`false` = incidencia de Séneca pendiente (Luz Roja forzada)'
+          example: true
+        esMayorEdad:
+          type: boolean
+          example: true
+        estadoLuz:
+          $ref: '#/components/schemas/EstadoLuz'
+        tieneFoto:
+          type: boolean
+          example: true
+        grupoActual:
+          type: object
+          allOf:
+            - $ref: '#/components/schemas/GrupoResumenDTO'
+          nullable: true
+        activo:
+          type: boolean
+          example: true
+        createdAt:
+          type: string
+          format: date-time
+          example: '2026-09-05T09:00:00Z'
+        updatedAt:
+          type: string
+          format: date-time
+          example: '2026-12-01T12:00:00Z'
+    FichaAccesoAlumnoDTO:
+      type: object
+      description: |
+        `FichaAccesoAlumnoDTO` de la ERS (RF-06). Con `estadoLuz = ROJO` los campos
+        `edad`, `fotoUrl` llegan a `null`, `observaciones` solo trae las no sensibles
+        y `aviso` contiene el texto de restricción.
+      required: [id, nombre, apellidos, nombreCompleto, estadoLuz, esMayorEdad, observaciones]
+      properties:
+        id:
+          type: integer
+          example: 41
+        nombre:
+          type: string
+          example: Lucía
+        apellidos:
+          type: string
+          example: Martín Romero
+        nombreCompleto:
+          type: string
+          example: Lucía Martín Romero
+        curso:
+          type: string
+          nullable: true
+          example: 2º DAW A
+        grupo:
+          type: object
+          allOf:
+            - $ref: '#/components/schemas/GrupoResumenDTO'
+          nullable: true
+        cursoAcademico:
+          type: string
+          nullable: true
+          example: 2026-2027
+        estadoLuz:
+          $ref: '#/components/schemas/EstadoLuz'
+        esMayorEdad:
+          type: boolean
+          example: true
+        edad:
+          type: integer
+          nullable: true
+          description: Solo con Luz Verde
+          example: 19
+        fotoUrl:
+          type: string
+          nullable: true
+          description: Solo con Luz Verde y foto disponible
+          example: /api/v1/alumnos/41/foto
+        aviso:
+          type: string
+          nullable: true
+          description: Solo con Luz Roja
+          example: null
+        observaciones:
+          type: array
+          description: Observaciones vigentes visibles para este perfil
+          items:
+            $ref: '#/components/schemas/ObservacionFichaDTO'
+        autorizacionVigente:
+          type: object
+          allOf:
+            - $ref: '#/components/schemas/AutorizacionResumenDTO'
+          nullable: true
+        ultimoMovimiento:
+          type: object
+          allOf:
+            - $ref: '#/components/schemas/MovimientoResumenDTO'
+          nullable: true
+    MatriculaResponseDTO:
+      type: object
+      required: [id, grupo, cursoAcademico, estado, fechaAlta]
+      properties:
+        id:
+          type: integer
+          example: 77
+        grupo:
+          $ref: '#/components/schemas/GrupoResumenDTO'
+        cursoAcademico:
+          type: string
+          example: 2026-2027
+        estado:
+          $ref: '#/components/schemas/EstadoMatricula'
+        fechaAlta:
+          type: string
+          format: date
+          example: '2026-09-10'
+        fechaBaja:
+          type: string
+          format: date
+          nullable: true
+          example: null
+
+    # ---- Observaciones ----
+    CreateObservacionDTO:
+      type: object
+      required: [texto]
+      properties:
+        tipo:
+          allOf:
+            - $ref: '#/components/schemas/TipoObservacion'
+          default: OTRA
+        texto:
+          type: string
+          minLength: 3
+          maxLength: 500
+          example: Sale a las 13:30 por contrato de trabajo (lunes a jueves)
+        sensible:
+          type: boolean
+          default: true
+          description: '`true` = se oculta en la ficha de menores'
+          example: false
+        fechaInicio:
+          type: string
+          format: date
+          description: Por defecto, hoy
+          example: '2026-10-01'
+        fechaFin:
+          type: string
+          format: date
+          nullable: true
+          description: '`null` = permanente. No puede ser anterior a fechaInicio.'
+          example: '2027-06-20'
+    UpdateObservacionDTO:
+      type: object
+      minProperties: 1
+      properties:
+        tipo:
+          $ref: '#/components/schemas/TipoObservacion'
+        texto:
+          type: string
+          minLength: 3
+          maxLength: 500
+          example: Sale a las 14:00 por contrato de trabajo
+        sensible:
+          type: boolean
+          example: false
+        fechaInicio:
+          type: string
+          format: date
+          example: '2026-10-01'
+        fechaFin:
+          type: string
+          format: date
+          nullable: true
+          example: '2027-03-31'
+    ObservacionFichaDTO:
+      type: object
+      description: Observación tal como se muestra en la ficha de conserjería
+      required: [id, tipo, texto, fechaInicio]
+      properties:
+        id:
+          type: integer
+          example: 5
+        tipo:
+          $ref: '#/components/schemas/TipoObservacion'
+        texto:
+          type: string
+          example: Sale a las 13:30 por contrato de trabajo (lunes a jueves)
+        fechaInicio:
+          type: string
+          format: date
+          example: '2026-10-01'
+        fechaFin:
+          type: string
+          format: date
+          nullable: true
+          example: '2027-06-20'
+    ObservacionResponseDTO:
+      type: object
+      required: [id, alumnoId, tipo, texto, sensible, fechaInicio, vigente, autor, createdAt]
+      properties:
+        id:
+          type: integer
+          example: 5
+        alumnoId:
+          type: integer
+          example: 41
+        tipo:
+          $ref: '#/components/schemas/TipoObservacion'
+        texto:
+          type: string
+          example: Sale a las 13:30 por contrato de trabajo (lunes a jueves)
+        sensible:
+          type: boolean
+          example: false
+        fechaInicio:
+          type: string
+          format: date
+          example: '2026-10-01'
+        fechaFin:
+          type: string
+          format: date
+          nullable: true
+          example: '2027-06-20'
+        vigente:
+          type: boolean
+          description: Calculado (fechaInicio ≤ hoy ≤ fechaFin)
+          example: true
+        autor:
+          $ref: '#/components/schemas/UsuarioResumenDTO'
+        createdAt:
+          type: string
+          format: date-time
+          example: '2026-09-30T11:00:00Z'
+        updatedAt:
+          type: string
+          format: date-time
+          example: '2026-09-30T11:00:00Z'
+    ObservacionPageDTO:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/ObservacionResponseDTO'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+
+    # ---- Autorizaciones de salida ----
+    CreateAutorizacionSalidaDTO:
+      type: object
+      required: [tipo, tutorLegal, motivo, fechaInicio]
+      properties:
+        tipo:
+          $ref: '#/components/schemas/TipoAutorizacion'
+        tutorLegal:
+          type: string
+          minLength: 3
+          maxLength: 160
+          description: Persona que firma la autorización
+          example: María Ortega Ruiz (madre)
+        motivo:
+          type: string
+          minLength: 3
+          maxLength: 300
+          example: Cita médica en el centro de salud
+        fechaInicio:
+          type: string
+          format: date
+          example: '2026-12-20'
+        fechaFin:
+          type: string
+          format: date
+          nullable: true
+          description: Obligatoria si `tipo = PUNTUAL`
+          example: '2026-12-20'
+        horaDesde:
+          type: string
+          pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+          nullable: true
+          description: Franja opcional; si se indica, también horaHasta
+          example: '12:00'
+        horaHasta:
+          type: string
+          pattern: '^([01]\d|2[0-3]):[0-5]\d$'
+          nullable: true
+          example: '14:00'
+    AutorizacionResumenDTO:
+      type: object
+      required: [id, tipo, fechaInicio]
+      properties:
+        id:
+          type: integer
+          example: 9
+        tipo:
+          $ref: '#/components/schemas/TipoAutorizacion'
+        fechaInicio:
+          type: string
+          format: date
+          example: '2026-12-20'
+        fechaFin:
+          type: string
+          format: date
+          nullable: true
+          example: '2026-12-20'
+        horaDesde:
+          type: string
+          nullable: true
+          example: '12:00'
+        horaHasta:
+          type: string
+          nullable: true
+          example: '14:00'
+    AutorizacionSalidaResponseDTO:
+      type: object
+      required: [id, alumnoId, tipo, tutorLegal, motivo, fechaInicio, vigente, registradaPor, createdAt]
+      properties:
+        id:
+          type: integer
+          example: 9
+        alumnoId:
+          type: integer
+          example: 58
+        tipo:
+          $ref: '#/components/schemas/TipoAutorizacion'
+        tutorLegal:
+          type: string
+          example: María Ortega Ruiz (madre)
+        motivo:
+          type: string
+          example: Cita médica en el centro de salud
+        fechaInicio:
+          type: string
+          format: date
+          example: '2026-12-20'
+        fechaFin:
+          type: string
+          format: date
+          nullable: true
+          example: '2026-12-20'
+        horaDesde:
+          type: string
+          nullable: true
+          example: '12:00'
+        horaHasta:
+          type: string
+          nullable: true
+          example: '14:00'
+        vigente:
+          type: boolean
+          description: Calculado (no revocada y dentro de fechas)
+          example: true
+        revocadaEn:
+          type: string
+          format: date-time
+          nullable: true
+          example: null
+        registradaPor:
+          $ref: '#/components/schemas/UsuarioResumenDTO'
+        createdAt:
+          type: string
+          format: date-time
+          example: '2026-12-19T13:10:00Z'
+    AutorizacionSalidaPageDTO:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/AutorizacionSalidaResponseDTO'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+
+    # ---- Movimientos ----
+    CreateMovimientoDTO:
+      type: object
+      required: [clientUuid, alumnoId, tipo]
+      properties:
+        clientUuid:
+          type: string
+          format: uuid
+          description: Generado por la SPA (crypto.randomUUID). Clave de idempotencia.
+          example: 0f8e6a52-91c4-4a1e-8d0b-6f2b9c7e1a34
+        alumnoId:
+          type: integer
+          minimum: 1
+          example: 41
+        tipo:
+          $ref: '#/components/schemas/TipoMovimiento'
+        fechaHora:
+          type: string
+          format: date-time
+          description: |
+            Momento real. Por defecto, la hora del servidor. Obligatorio en los lotes
+            offline. No puede superar la hora del servidor en más de 5 minutos.
+          example: '2026-12-20T11:20:00Z'
+        autorizacionExcepcional:
+          type: boolean
+          default: false
+          description: Confirmación explícita del conserje para la salida de un menor sin autorización
+          example: false
+        motivoExcepcion:
+          type: string
+          minLength: 10
+          maxLength: 300
+          description: Obligatorio si autorizacionExcepcional = true
+          example: Indisposición, la madre lo recoge en conserjería
+        denegada:
+          type: boolean
+          default: false
+          description: Registra un intento de salida que el conserje ha denegado
+          example: false
+        observacionPuntual:
+          type: string
+          maxLength: 300
+          example: Sale a las 13:30 por contrato de trabajo
+    MovimientoResumenDTO:
+      type: object
+      required: [id, tipo, fechaHora]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1874
+        tipo:
+          $ref: '#/components/schemas/TipoMovimiento'
+        fechaHora:
+          type: string
+          format: date-time
+          example: '2026-12-20T07:55:12Z'
+    MovimientoResponseDTO:
+      type: object
+      required: [id, alumno, conserje, tipo, estadoAutorizacion, fechaHora, registradoEn, origen, clientUuid]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 1875
+        alumno:
+          $ref: '#/components/schemas/AlumnoResumenDTO'
+        conserje:
+          $ref: '#/components/schemas/UsuarioResumenDTO'
+        tipo:
+          $ref: '#/components/schemas/TipoMovimiento'
+        estadoAutorizacion:
+          $ref: '#/components/schemas/EstadoAutorizacionMovimiento'
+        autorizacionId:
+          type: integer
+          nullable: true
+          description: Solo si estadoAutorizacion = AUTORIZACION_PREVIA
+          example: null
+        motivoExcepcion:
+          type: string
+          nullable: true
+          example: null
+        observacionPuntual:
+          type: string
+          nullable: true
+          example: Sale a las 13:30 por contrato de trabajo
+        fechaHora:
+          type: string
+          format: date-time
+          description: Momento real del movimiento
+          example: '2026-12-20T11:20:00Z'
+        registradoEn:
+          type: string
+          format: date-time
+          description: Llegada al servidor
+          example: '2026-12-20T11:20:01Z'
+        origen:
+          $ref: '#/components/schemas/OrigenMovimiento'
+        clientUuid:
+          type: string
+          format: uuid
+          example: 0f8e6a52-91c4-4a1e-8d0b-6f2b9c7e1a34
+    MovimientoPageDTO:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/MovimientoResponseDTO'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+    CreateLoteMovimientosDTO:
+      type: object
+      required: [movimientos]
+      properties:
+        movimientos:
+          type: array
+          minItems: 1
+          maxItems: 200
+          description: Cola local en orden cronológico; cada elemento exige fechaHora
+          items:
+            $ref: '#/components/schemas/CreateMovimientoDTO'
+          example:
+            - clientUuid: 6a1f3e2b-7c4d-4e8f-9a0b-1c2d3e4f5a6b
+              alumnoId: 41
+              tipo: SALIDA
+              fechaHora: '2026-12-20T11:02:00Z'
+            - clientUuid: 9b8c7d6e-5f4a-4b3c-8d2e-1f0a9b8c7d6e
+              alumnoId: 58
+              tipo: SALIDA
+              fechaHora: '2026-12-20T11:04:30Z'
+    ResultadoLoteItemDTO:
+      type: object
+      required: [clientUuid, resultado]
+      properties:
+        clientUuid:
+          type: string
+          format: uuid
+          example: 9b8c7d6e-5f4a-4b3c-8d2e-1f0a9b8c7d6e
+        resultado:
+          type: string
+          enum: [CREADO, DUPLICADO, RECHAZADO]
+          example: RECHAZADO
+        movimiento:
+          type: object
+          allOf:
+            - $ref: '#/components/schemas/MovimientoResponseDTO'
+          nullable: true
+        error:
+          type: object
+          allOf:
+            - $ref: '#/components/schemas/ErrorResponse'
+          nullable: true
+          description: Solo si resultado = RECHAZADO
+    LoteMovimientosResponseDTO:
+      type: object
+      required: [total, creados, duplicados, rechazados, resultados]
+      properties:
+        total:
+          type: integer
+          example: 2
+        creados:
+          type: integer
+          example: 1
+        duplicados:
+          type: integer
+          example: 0
+        rechazados:
+          type: integer
+          example: 1
+        resultados:
+          type: array
+          items:
+            $ref: '#/components/schemas/ResultadoLoteItemDTO'
+
+    # ---- Importaciones ----
+    CreateImportacionDTO:
+      type: object
+      required: [fichero, cursoAcademicoId]
+      properties:
+        fichero:
+          type: string
+          format: binary
+          description: Exportación de Séneca (.csv o .xml, máx. 5 MB)
+        cursoAcademicoId:
+          type: integer
+          minimum: 1
+          example: 3
+    ResumenImportacionDTO:
+      type: object
+      required: [totalProcesados, insertados, actualizados, errores]
+      properties:
+        totalProcesados:
+          type: integer
+          example: 2480
+        insertados:
+          type: integer
+          example: 312
+        actualizados:
+          type: integer
+          example: 2161
+        errores:
+          type: integer
+          description: Filas en cuarentena (incidencias)
+          example: 7
+    ImportacionResponseDTO:
+      type: object
+      required: [id, nombreFichero, formato, estado, cursoAcademico, administrador, resumen, iniciadaEn]
+      properties:
+        id:
+          type: integer
+          example: 15
+        nombreFichero:
+          type: string
+          example: alumnado_seneca_2026-12-14.csv
+        formato:
+          $ref: '#/components/schemas/FormatoImportacion'
+        estado:
+          $ref: '#/components/schemas/EstadoImportacion'
+        cursoAcademico:
+          type: string
+          example: 2026-2027
+        administrador:
+          $ref: '#/components/schemas/UsuarioResumenDTO'
+        resumen:
+          $ref: '#/components/schemas/ResumenImportacionDTO'
+        iniciadaEn:
+          type: string
+          format: date-time
+          example: '2026-12-14T09:00:00Z'
+        finalizadaEn:
+          type: string
+          format: date-time
+          nullable: true
+          example: '2026-12-14T09:00:06Z'
+    ImportacionPageDTO:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/ImportacionResponseDTO'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+    IncidenciaImportacionResponseDTO:
+      type: object
+      description: Fila en cuarentena. No incluye la línea original (puede contener datos sensibles).
+      required: [id, numeroLinea, tipo, mensaje]
+      properties:
+        id:
+          type: integer
+          example: 203
+        numeroLinea:
+          type: integer
+          example: 17
+        tipo:
+          $ref: '#/components/schemas/TipoIncidencia'
+        mensaje:
+          type: string
+          example: Fila sin fecha de nacimiento; el alumno se marca como Luz Roja.
+        nia:
+          type: string
+          nullable: true
+          description: NIA de la fila, si se pudo leer
+          example: '7654321'
+    IncidenciaImportacionPageDTO:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/IncidenciaImportacionResponseDTO'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+
+    # ---- Carnets ----
+    CreateEmisionCarnetDTO:
+      type: object
+      required: [alumnoIds, formato]
+      properties:
+        alumnoIds:
+          type: array
+          minItems: 1
+          maxItems: 100
+          uniqueItems: true
+          items:
+            type: integer
+            minimum: 1
+          example: [41, 63]
+        formato:
+          $ref: '#/components/schemas/FormatoCarnet'
+    EmisionCarnetResponseDTO:
+      type: object
+      required: [id, alumno, emitidoPor, formato, emitidoEn]
+      properties:
+        id:
+          type: integer
+          example: 31
+        alumno:
+          $ref: '#/components/schemas/AlumnoResumenDTO'
+        emitidoPor:
+          $ref: '#/components/schemas/UsuarioResumenDTO'
+        formato:
+          $ref: '#/components/schemas/FormatoCarnet'
+        emitidoEn:
+          type: string
+          format: date-time
+          example: '2026-12-20T12:30:00Z'
+    EmisionCarnetPageDTO:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/EmisionCarnetResponseDTO'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+
+    # ---- Auditoría ----
+    RegistroAuditoriaResponseDTO:
+      type: object
+      required: [id, accion, createdAt]
+      properties:
+        id:
+          type: integer
+          format: int64
+          example: 9021
+        usuario:
+          type: object
+          allOf:
+            - $ref: '#/components/schemas/UsuarioResumenDTO'
+          nullable: true
+          description: '`null` solo en LOGIN_FALLIDO de un email inexistente'
+        accion:
+          $ref: '#/components/schemas/AccionAuditoria'
+        entidad:
+          type: string
+          nullable: true
+          example: movimientos
+        entidadId:
+          type: integer
+          format: int64
+          nullable: true
+          example: 1876
+        detalle:
+          type: string
+          nullable: true
+          example: 'Salida excepcional: indisposición, la madre lo recoge en conserjería'
+        ipOrigen:
+          type: string
+          nullable: true
+          example: 192.168.10.23
+        createdAt:
+          type: string
+          format: date-time
+          example: '2026-12-20T11:20:01Z'
+    RegistroAuditoriaPageDTO:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/RegistroAuditoriaResponseDTO'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'

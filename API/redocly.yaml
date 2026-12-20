@@ -1,0 +1,6 @@
+# Configuración de `npx @redocly/cli lint API/openapi.yaml`
+extends:
+  - recommended
+rules:
+  # Los servidores locales de Docker Compose son intencionados (entorno de desarrollo).
+  no-server-example.com: off
